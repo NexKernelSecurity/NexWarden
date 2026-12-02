@@ -25,6 +25,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # 1.5M warm-up + 1M measured events through the pipeline; RSS must stay flat.
+      - name: Soak test (memory stays flat)
+        run: cargo xtask soak
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   # Loads the kernel programs on a real 5.15 kernel (Ubuntu 22.04 guest under QEMU/KVM)

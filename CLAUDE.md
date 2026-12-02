@@ -46,7 +46,7 @@ cargo xtask build-ebpf                   # eBPF object only (fast kernel-side ch
 cargo xtask run                          # build, then sudo -E nexwardend
 RUST_LOG=debug cargo xtask run           # more logging
 cargo test                               # unit tests (== cargo xtask test)
-cargo xtask soak                         # 1M-event pipeline soak (after 1.5M warm-up): memory must stay flat
+cargo xtask soak                         # 1M-event pipeline soak (after 1.5M warm-up): memory must stay flat (CI runs it)
 cargo xtask integration-test             # root + real kernel, VM/container only (briefly enforces host-wide)
 NW_IT_VERBOSE=1 cargo xtask integration-test   # also print every event the test skips
 cargo xtask vm-test                      # integration-test inside a QEMU guest, Ubuntu 22.04 = kernel 5.15
