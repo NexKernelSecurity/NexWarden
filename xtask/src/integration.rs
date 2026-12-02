@@ -38,6 +38,14 @@ const PIN_DIR: &str = "/sys/fs/bpf/nexwarden-it";
 const IDENTITY_ID: u64 = 4242;
 const EPERM: &str = "1";
 const T: Duration = Duration::from_secs(15);
+const DIR: &str = "/tmp/nexwarden-it";
+
+fn config_toml(mode: &str) -> String {
+    format!(
+        "[agent]\nmode = \"{mode}\"\nstate_dir = \"{DIR}/state\"\npin_dir = \"{PIN_DIR}\"\n\
+         [sink]\nstdout_events = true\n[policy]\npath = \"{DIR}/policy.yaml\"\n[api]\nsocket = \"{DIR}/api.sock\"\n"
+    )
+}
 
 /// Kills the child on drop so a failed assertion never leaves anything running.
 struct Guard(Child);
@@ -60,7 +68,7 @@ fn effective_uid() -> anyhow::Result<u32> {
 }
 
 /// Entry point: re-executes itself under sudo if needed.
-pub fn run(agent: &Path) -> anyhow::Result<()> {
+pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     if effective_uid()? != 0 {
         let me = std::env::current_exe()?;
         let status = Command::new("sudo")
@@ -68,12 +76,17 @@ pub fn run(agent: &Path) -> anyhow::Result<()> {
             .arg(me)
             .args(["integration-test", "--no-build", "--agent"])
             .arg(agent)
+            .arg("--cli")
+            .arg(cli)
             .status()
             .context("spawning sudo")?;
         ensure!(status.success(), "integration test failed");
         return Ok(());
     }
     mount_bpffs()?;
+    let _ = std::fs::remove_dir_all(DIR);
+    std::fs::create_dir_all(DIR)?;
+    std::fs::write(format!("{DIR}/config.toml"), config_toml("audit"))?;
     let (agent, events) = start_agent(agent)?;
     let me = Events {
         rx: events,
@@ -82,9 +95,10 @@ pub fn run(agent: &Path) -> anyhow::Result<()> {
     .with_host_tgid()?;
     me.attribution()?;
     me.enforcement()?;
+    me.learn_generate_enforce(agent.0.id(), cli)?;
     drop(agent);
     ensure!(
-        !Path::new(PIN_DIR).join(maps::POLICY).exists(),
+        !Path::new(PIN_DIR).join(maps::POLICY_0).exists(),
         "agent left pinned maps behind"
     );
     println!("integration test: all checks passed");
@@ -108,13 +122,8 @@ fn mount_bpffs() -> anyhow::Result<()> {
 
 fn start_agent(agent: &Path) -> anyhow::Result<(Guard, Receiver<Value>)> {
     let mut child = Command::new(agent)
-        .args(["--mode", "audit", "--pin-dir", PIN_DIR, "--stdout-events"])
-        .args([
-            "--state-dir",
-            "/tmp/nexwarden-it-state",
-            "--config",
-            "/nonexistent/nexwarden-it.toml",
-        ])
+        .arg("--config")
+        .arg(format!("{DIR}/config.toml"))
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", agent.display()))?;
@@ -241,17 +250,27 @@ impl Events {
     fn enforcement(&self) -> anyhow::Result<()> {
         let mut mode_map = open(maps::MODE, Array::<MapData, Config>::try_from)?;
         let mut identity = open(maps::IDENTITY, HashMap::<MapData, u32, u64>::try_from)?;
-        let mut policy = open(maps::POLICY, LpmTrie::<MapData, PolicyKey, u32>::try_from)?;
+        // Rules go into the bank the kernel currently uses (no policy file is loaded,
+        // so the agent leaves the generation alone).
+        let current = mode_map.get(&0, 0)?;
+        let bank = maps::policy_bank(current.policy_gen);
+        let mut policy = open(bank, LpmTrie::<MapData, PolicyKey, u32>::try_from)?;
         let set_mode = |m: &mut Array<MapData, Config>, mode| {
             m.set(
                 0,
                 &Config {
                     mode,
                     unknown_action: action::ALLOW,
+                    ..current
                 },
                 0,
             )
         };
+        // Mark identity 4242 as covered by the policy: without a matching rule it is
+        // denied (no_rule) rather than given the default action.
+        let (marker_len, marker_key) = PolicyKey::marker(IDENTITY_ID);
+        let marker = Key::new(marker_len, marker_key);
+        policy.insert(&marker, &action::DENY, 0)?;
 
         let mut probe = Probe::start(self)?;
         let tgid = u32::try_from(probe.tgid)?;
@@ -310,6 +329,157 @@ impl Events {
         // Fail safe whatever happened above.
         let _ = set_mode(&mut mode_map, mode::AUDIT);
         let _ = identity.remove(&tgid);
+        let _ = policy.remove(&marker);
+        let _ = policy.remove(&rule([9, 9, 9, 0], 24));
+        result
+    }
+}
+
+impl Events {
+    /// Learn for `NW_IT_LEARN_SECS` (default 60) seconds, generate a policy with the
+    /// CLI, check it with validate and diff, switch to enforce with it, then confirm
+    /// normal traffic still passes and a new destination from the same binary gets
+    /// EPERM.
+    fn learn_generate_enforce(&self, agent_pid: u32, cli: &Path) -> anyhow::Result<()> {
+        let reload = |mode: &str| -> anyhow::Result<()> {
+            std::fs::write(format!("{DIR}/config.toml"), config_toml(mode))?;
+            ensure!(
+                Command::new("kill")
+                    .args(["-HUP", &agent_pid.to_string()])
+                    .status()?
+                    .success(),
+                "SIGHUP failed"
+            );
+            Ok(())
+        };
+        let nexwarden = |args: &[&str]| -> anyhow::Result<(i32, String)> {
+            let o = Command::new(cli)
+                .arg("--socket")
+                .arg(format!("{DIR}/api.sock"))
+                .args(args)
+                .output()
+                .context("running nexwarden")?;
+            Ok((
+                o.status.code().unwrap_or(-1),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            ))
+        };
+        let status = |pred: &dyn Fn(&Value) -> bool| -> anyhow::Result<Value> {
+            let deadline = Instant::now() + T;
+            loop {
+                let (rc, out) = nexwarden(&["status"])?;
+                if rc == 0
+                    && let Ok(v) = serde_json::from_str::<Value>(&out)
+                    && pred(&v)
+                {
+                    return Ok(v);
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "agent status never matched: {out}"
+                );
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        };
+
+        reload("learn")?;
+        status(&|v| v["mode"] == "learn")?;
+        let mut probe = Probe::start(self)?;
+        let secs: u64 = std::env::var("NW_IT_LEARN_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        println!("..  learning normal traffic of the probe for {secs}s");
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            ensure!(
+                probe.send("tcp", "1.1.1.1", 443)? == "0",
+                "learning: tcp 1.1.1.1:443 failed"
+            );
+            ensure!(
+                probe.send("udp", "8.8.8.8", 53)? == "0",
+                "learning: udp 8.8.8.8:53 failed"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        std::thread::sleep(Duration::from_secs(2)); // store commit
+
+        let file = format!("{DIR}/generated.yaml");
+        let (rc, out) = nexwarden(&[
+            "policy",
+            "generate",
+            "--since-days",
+            "1",
+            "--name",
+            "it-learned",
+            "-o",
+            &file,
+        ])?;
+        ensure!(rc == 0, "generate failed: {out}");
+        let yaml = std::fs::read_to_string(&file)?;
+        ensure!(
+            yaml.contains("cidr: \"1.1.1.1/32\"") && yaml.contains("cidr: \"8.8.8.8/32\""),
+            "generated policy misses the learned flows:\n{yaml}"
+        );
+        println!(
+            "ok  policy generate -> {} rules",
+            yaml.matches("  - name:").count()
+        );
+        let (rc, out) = nexwarden(&["policy", "validate", &file])?;
+        ensure!(rc == 0, "validate failed: {out}");
+        let (rc, out) = nexwarden(&["policy", "diff", &file, "--days", "1"])?;
+        ensure!(
+            rc == 0 && out.contains("nothing would be blocked"),
+            "diff of the generated policy blocks learned traffic:\n{out}"
+        );
+        println!("ok  policy validate + diff: nothing would be blocked");
+
+        std::fs::copy(&file, format!("{DIR}/policy.yaml"))?;
+        reload("enforce")?;
+        status(&|v| {
+            v["mode"] == "enforce"
+                && v["policy"]["name"] == "it-learned"
+                && v["policy"]["covered"].as_u64().unwrap_or(0) > 0
+        })?;
+        println!("ok  enforce mode with the generated policy installed");
+
+        let result = (|| -> anyhow::Result<()> {
+            for (proto, host, port) in [("tcp", "1.1.1.1", 443), ("udp", "8.8.8.8", 53)] {
+                let rc = probe.send(proto, host, port)?;
+                ensure!(
+                    rc == "0",
+                    "normal traffic {proto} {host}:{port} returned {rc} under enforce"
+                );
+            }
+            println!("ok  learned traffic still passes (tcp 1.1.1.1:443, udp 8.8.8.8:53)");
+            let rc = probe.send("tcp", "9.9.9.9", 443)?;
+            ensure!(
+                rc == EPERM,
+                "unexpected connection to 9.9.9.9:443 returned {rc}, want EPERM"
+            );
+            let ev = self
+                .wait_for(T, |v| connect_event(v, probe.tgid, "9.9.9.9:443", "tcp"))
+                .context("no event for the denied connection")?;
+            ensure!(
+                ev["verdict"] == "deny"
+                    && ev["flags"]
+                        .as_array()
+                        .is_some_and(|f| f.iter().any(|x| x == "no_rule")),
+                "denied event: {ev}"
+            );
+            println!(
+                "ok  new destination from the same binary -> EPERM, verdict=deny flags={}",
+                ev["flags"]
+            );
+            Ok(())
+        })();
+        // Back to audit without a policy, whatever happened.
+        let _ = std::fs::remove_file(format!("{DIR}/policy.yaml"));
+        let _ = reload("audit");
         result
     }
 }
@@ -320,9 +490,9 @@ fn open<T>(name: &str, f: impl FnOnce(Map) -> Result<T, aya::maps::MapError>) ->
     Ok(f(Map::from_map_data(data)?)?)
 }
 
-/// A Python process that runs one TCP connect to 1.1.1.1:443 per stdin line and
-/// prints the errno (0 = connected, 1 = EPERM from our hook). It never execs, so the
-/// identity written for it stays valid.
+/// A Python process that, per stdin line `tcp|udp HOST PORT`, makes one TCP
+/// connect or one unconnected UDP sendto and prints the errno (0 = ok, 1 = EPERM
+/// from our hook). It never execs, so its identity stays the same throughout.
 struct Probe {
     _child: Guard,
     tgid: u64,
@@ -332,7 +502,7 @@ struct Probe {
 
 impl Probe {
     fn start(events: &Events) -> anyhow::Result<Self> {
-        let code = "import socket,sys\nprint('ready',flush=True)\nfor _ in sys.stdin:\n    s=socket.socket(); s.settimeout(5)\n    print(s.connect_ex(('1.1.1.1',443)),flush=True); s.close()\n";
+        let code = "import socket,sys\nprint('ready',flush=True)\nfor line in sys.stdin:\n    p,h,port=line.split()\n    try:\n        if p=='tcp':\n            s=socket.socket(); s.settimeout(5); rc=s.connect_ex((h,int(port))); s.close()\n        else:\n            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'x',(h,int(port))); rc=0; s.close()\n    except OSError as e:\n        rc=e.errno\n    print(rc,flush=True)\n";
         let mut cmd = Command::new("python3");
         cmd.args(["-u", "-c", code])
             .stdin(Stdio::piped())
@@ -357,7 +527,11 @@ impl Probe {
     }
 
     fn connect(&mut self) -> anyhow::Result<String> {
-        writeln!(self.stdin)?;
+        self.send("tcp", "1.1.1.1", 443)
+    }
+
+    fn send(&mut self, proto: &str, host: &str, port: u16) -> anyhow::Result<String> {
+        writeln!(self.stdin, "{proto} {host} {port}")?;
         self.line()
     }
 }

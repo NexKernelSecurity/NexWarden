@@ -1,0 +1,89 @@
+# Policies
+
+A policy says which network traffic each program may have. `nexwardend` compiles it into the kernel, where `connect()` and unconnected `sendto()` calls that the policy doesn't allow fail with `EPERM` in enforce mode.
+
+## Format (`apiVersion: nexwarden/v1`)
+
+```yaml
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: plant-gateway
+  description: Modbus gateway and historian on the jump host
+  author: ot-security
+  created: "2026-12-03"
+defaultAction: deny           # processes no rule selects: allow | audit | deny
+include:                      # RulePack files, relative to this file
+  - packs/base.yaml
+rules:
+  - name: modbus-gateway
+    selector:                 # all given fields must match
+      exe: /opt/scada/bin/modbus-gw      # glob: * within a path segment, ** across, ? one char
+      unit: modbus-gw.service            # glob; long-lived .service units only
+      user: scada                        # user name (or numeric uid)
+      # sha256: <64 hex>                 # exact binary
+      # image: registry.local/gw:*       # container image glob
+    action: allow             # allow (default) | audit (allowed, flagged for review)
+    network:
+      - { direction: outbound, protocol: tcp, cidr: 10.20.1.0/24, ports: [502] }
+      - { protocol: udp, dns: ntp.plant.local, ports: [123] }
+      - { direction: inbound, protocol: tcp, cidr: 10.30.0.0/24, ports: ["4840-4841"] }
+```
+
+A permission has:
+- `direction`: `outbound` (default) or `inbound`.
+- `protocol`: `any` (default), `tcp`, `udp`, `icmp` or `icmpv6`.
+- **Exactly one** peer: `cidr` (an address or prefix; host bits must be zero) or `dns` (a host name).
+- `ports`: optional, for any port when left out. For outbound it is the remote port; for inbound, the local service port. `icmp` permissions take no ports; `any` with ports means TCP and UDP.
+
+A `kind: RulePack` file has the same `metadata`, `include` and `rules`, but no `defaultAction`. Its rules are added before the including file's rules. Includes may nest up to 8 levels, and cycles are rejected.
+
+`nexwarden policy schema` prints the JSON Schema (`--pack` for rule packs). Editors that support YAML schemas can use it for completion and checking.
+
+## Semantics
+
+For a connection from a process with identity *I* (executable, SHA-256, long-lived unit, container image, user):
+1. The rules whose selector matches *I* **cover** it. If none does, `defaultAction` applies.
+2. Otherwise the connection is allowed if **any** permission of those rules matches it. `allow` beats `audit`, and there are no deny rules. If no permission matches, it is denied.
+
+The kernel resolves lookups differently: (protocol, port), then (protocol, any port), then (any protocol), with the longest address prefix winning within each. The compiler adds the entries needed to make the two agree. A property test (10,000 random policies) checks that the compiled map and these semantics give the same verdict and flags for every flow.
+
+Processes the agent hasn't classified yet (no identity) get `agent.unknown_action` instead, which is set in the agent config, not the policy.
+
+## Validation
+
+`nexwarden policy validate policy.yaml` parses strictly: unknown keys are errors, and errors carry `file:line:column`. It then runs a lint pass:
+- **warning:** an allow for any address (`0.0.0.0/0`, `::/0`).
+- **warning:** a permission shadowed by a broader one (same or broader selector, at least as strong an action), which therefore has no effect.
+- **info:** rules that can select the same process with overlapping permissions.
+- **info:** rules that allow no traffic.
+
+## DNS names
+
+`dns:` targets are resolved by the agent through the nameservers in `/etc/resolv.conf`, honouring TTLs (`dns.min_ttl_secs`, `dns.max_ttl_secs`). With `dns.sniff` on, the agent also learns the answers applications actually received, from DNS responses on the wire. It uses an AF_PACKET socket that a classic BPF filter limits to UDP source port 53, so it also sees answers a local stub such as systemd-resolved hands to programs. Each new address installs a new policy generation. Addresses stay for their TTL plus 5 minutes, and existing connections are never cut.
+
+Limits, by design kept simple:
+- **Host-wide, not per process:** if anything on the host resolved the name to an address, every rule with that name allows it.
+- **Not visible:** DNS over TCP, DoT/DoH, responses carried with IPv6 extension headers, and fragmented responses are not seen.
+- **Race on new addresses:** an application can connect to a brand-new answer (round-robin or CDN names) before the policy update lands. That first connection is denied in enforce mode; a retry succeeds.
+- **Prefer CIDRs:** on OT networks, with static addresses, `cidr:` is simpler and stricter.
+
+## Rollout: learn → audit → enforce
+
+1. **Learn.** Run with `agent.mode = "learn"`. The agent aggregates connections per identity into flows. These are identity, direction, protocol, remote prefix and port, with first/last seen and a count, kept for `flows.max_age_days`.
+2. **Generate.** `nexwarden policy generate --since-days 7 -o policy.yaml` writes a minimal, readable policy, one rule per identity that used the network:
+   - ports are merged into ranges;
+   - 4 or more hosts of one /24 (or /64) on the same ports collapse into the prefix (`--collapse`);
+   - peers whose DNS name was observed are written as `dns:`;
+   - comments carry counts and first/last seen.
+
+   Selectors use exe, unit, image and user; `--pin-sha256` adds the binary hash, after which upgrades need a new policy.
+3. **Review and diff.** `nexwarden policy diff policy.yaml --days 7` replays the observed traffic of the last N days against the policy. It lists what would be blocked and what only an audit rule allows, and exits 2 if anything would be blocked.
+4. **Audit.** Install the policy and set `agent.mode = "audit"`, then `systemctl reload nexwardend`. Would-be denies are logged (decision log, `would_deny` flag) but allowed.
+5. **Enforce.** Set `agent.mode = "enforce"` and reload. Policy and mode changes take effect atomically, without restarting the agent.
+
+## How a policy reaches the kernel
+
+`nexwardend` compiles the policy for every identity it has seen and writes the result into the inactive one of two kernel policy maps. It then flips `MODE.policy_gen` with a single array write. A decision reads the generation once, so it sees the old policy or the new one, never a mix. Generation and map choice are explained in docs/ARCHITECTURE.md.
+
+A newly seen program that the policy selects gets its entries installed before its identity is published to the kernel, so it is never briefly treated as not covered. The agent's own DNS lookups use a reserved identity that the compiler always allows to reach the configured nameservers on port 53.

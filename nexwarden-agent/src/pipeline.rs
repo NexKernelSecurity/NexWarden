@@ -23,10 +23,12 @@ use serde_json::{Value, json};
 use crate::{
     cache::BoundedMap,
     config::Config,
+    dns,
     enrich::{Enricher, ProcessRecord, Snapshot},
     events::{self, Clock, Event},
     identity::{Classified, Classifier, KernelMaps},
     metrics::Metrics,
+    policy::Engine,
     store::{FlowKey, Store},
 };
 
@@ -99,6 +101,11 @@ pub struct Pipeline<M: KernelMaps> {
     last_flush: Instant,
     last_prune: Instant,
     commits: u64,
+    engine: Engine,
+    dns_rx: Option<Receiver<dns::Update>>,
+    /// During the startup scan: publish IDENTITY only after one policy install.
+    deferred: Option<Vec<u32>>,
+    install_pending: bool,
 }
 
 impl<M: KernelMaps> Pipeline<M> {
@@ -110,10 +117,15 @@ impl<M: KernelMaps> Pipeline<M> {
         maps: M,
         metrics: Arc<Metrics>,
         out: Option<Box<dyn Write + Send>>,
+        engine: Engine,
     ) -> Self {
         let entries = cfg.enrich.process_cache_entries;
         Self {
-            classifier: Classifier::new(entries),
+            classifier: Classifier::new(entries, None),
+            engine,
+            dns_rx: None,
+            deferred: None,
+            install_pending: false,
             procs: BoundedMap::new(entries),
             known_ids: BoundedMap::new(entries),
             cfg,
@@ -129,10 +141,50 @@ impl<M: KernelMaps> Pipeline<M> {
         }
     }
 
-    /// Applies a reloaded configuration.
+    /// The agent's own host pid: its traffic uses the reserved agent identity.
+    pub fn with_agent_pid(mut self, pid: Option<u32>) -> Self {
+        self.classifier = Classifier::new(self.cfg.enrich.process_cache_entries, pid);
+        self
+    }
+
+    /// Feeds DNS answers (resolver and sniffer) into the policy engine and store.
+    pub fn with_dns(mut self, rx: Receiver<dns::Update>) -> Self {
+        self.dns_rx = Some(rx);
+        self
+    }
+
+    /// Loads (or reloads) the policy file and installs it.
+    pub fn load_policy(&mut self) {
+        let cfg = Arc::clone(&self.cfg);
+        self.engine.load(&cfg, &mut self.maps);
+    }
+
+    /// Applies a reloaded configuration: enrichment knobs, MODE, and the policy
+    /// file (re-read on every reload).
     pub fn set_config(&mut self, cfg: Arc<Config>) {
         self.enricher.set_config(&cfg.enrich);
+        self.engine.set_mode(&cfg, &mut self.maps);
         self.cfg = cfg;
+        self.load_policy();
+    }
+
+    fn drain_dns(&mut self) {
+        let Some(rx) = &self.dns_rx else { return };
+        let now_ms = self.clock.unix_ms(events::monotonic_ns());
+        let answers: Vec<dns::Answer> = rx
+            .try_iter()
+            .take(4096)
+            .map(|u| match u {
+                dns::Update::Resolved(a) | dns::Update::Observed(a) => a,
+            })
+            .collect();
+        for a in &answers {
+            self.engine.dns(a, now_ms);
+            for addr in &a.addrs {
+                self.store.add_name(*addr, &a.name, now_ms);
+            }
+        }
+        self.engine.tick(&mut self.maps, now_ms);
     }
 
     /// Enrich + Classify for one process, cached until it exits.
@@ -145,8 +197,22 @@ impl<M: KernelMaps> Pipeline<M> {
             Metrics::inc(&self.metrics.enrich_partial);
         }
         let class = self.classifier.classify(&record);
-        self.classifier
-            .publish(&record, &class, after_exec, &self.enricher, &mut self.maps);
+        // A newly seen identity the policy selects gets its entries installed before
+        // its IDENTITY entry exists, so it is never briefly "uncovered".
+        if !class.partial && !class.inferred && self.engine.observe(class.id, &class.identity) {
+            if self.deferred.is_some() {
+                self.install_pending = true;
+            } else {
+                self.engine.install(&mut self.maps);
+            }
+        }
+        match self.deferred.as_mut() {
+            Some(d) => d.push(tgid),
+            None => {
+                self.classifier
+                    .publish(&record, &class, after_exec, &self.enricher, &mut self.maps)
+            }
+        }
         if self.known_ids.get(&class.id).is_none() {
             self.known_ids.insert(class.id, ());
             let row = json!({ "identity": &class, "first_seen_ms": self.clock.unix_ms(events::monotonic_ns()) });
@@ -293,9 +359,20 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Classifies processes that were already running (no Exec event for them).
     pub fn startup_scan(&mut self) -> usize {
         let pids = self.enricher.pids();
+        self.deferred = Some(Vec::new());
         for &pid in &pids {
             let snap = self.maps.process(pid).unwrap_or_default();
             self.process(pid, &snap, false);
+        }
+        // One policy install for everything found, then publish the identities.
+        if std::mem::take(&mut self.install_pending) {
+            self.engine.install(&mut self.maps);
+        }
+        for tgid in self.deferred.take().unwrap_or_default() {
+            if let Some(e) = self.procs.get(&tgid).cloned() {
+                self.classifier
+                    .publish(&e.record, &e.class, false, &self.enricher, &mut self.maps);
+            }
         }
         self.maintain(true);
         pids.len()
@@ -373,6 +450,7 @@ impl<M: KernelMaps> Pipeline<M> {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             heartbeat.store(events::monotonic_ns(), Relaxed);
+            self.drain_dns();
             if cfg_rx.has_changed().unwrap_or(false) {
                 let cfg = Arc::clone(&cfg_rx.borrow_and_update());
                 self.set_config(cfg);
@@ -475,6 +553,10 @@ mod tests {
         let enricher = Enricher::new(&cfg.enrich, true);
         // Small page cache so the soak test reaches steady state well within 1M events.
         let store = Store::open_with_cache(state, 4 * 1024 * 1024).unwrap();
+        if cfg.policy.path == crate::config::PolicyCfg::default().path {
+            cfg.policy.path = state.join("no-policy.yaml");
+        }
+        let engine = Engine::new(&cfg, &[], Arc::default());
         Pipeline::new(
             Arc::new(cfg),
             enricher,
@@ -482,6 +564,7 @@ mod tests {
             FakeMaps::default(),
             Arc::new(Metrics::default()),
             None,
+            engine,
         )
     }
 
@@ -573,6 +656,39 @@ mod tests {
         h.process(78, 1, "sshd", "/usr/sbin/sshd", &["sshd"], 0, "0::/\n");
         p.handle(&connect(78, [1, 1, 1, 1], 443, 0));
         assert_eq!(p.maps.ids[&78], 4242);
+    }
+
+    #[test]
+    fn policy_covers_new_identities_before_their_identity_is_published() {
+        let h = FakeHost::new();
+        h.process(
+            42,
+            1,
+            "modbus-gw",
+            "/opt/gw",
+            &["modbus-gw"],
+            0,
+            "0::/system.slice/gw.service\n",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let exe = h.path("opt/gw").display().to_string();
+        let policy = d.path().join("policy.yaml");
+        std::fs::write(&policy, format!("apiVersion: nexwarden/v1\nkind: Policy\nmetadata: {{ name: t }}\ndefaultAction: deny\nrules:\n  - name: gw\n    selector: {{ exe: {exe:?} }}\n    network: [ {{ protocol: tcp, cidr: 10.0.0.0/8, ports: [502] }} ]\n")).unwrap();
+        let mut p = pipeline(&h, d.path(), |c| c.policy.path = policy.clone());
+        p.load_policy();
+        let generation = p.maps.cfg.policy_gen;
+        p.handle(&exec(42, 1, "/opt/gw"));
+        let id = p.maps.ids[&42];
+        assert!(
+            p.maps.cfg.policy_gen > generation,
+            "installed again for the new identity"
+        );
+        let marker = p
+            .maps
+            .active()
+            .keys()
+            .any(|(_, k)| k.identity == id && k.protocol == nexwarden_common::proto::MARKER);
+        assert!(marker, "the new identity is covered in the active bank");
     }
 
     #[test]

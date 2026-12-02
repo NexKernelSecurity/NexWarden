@@ -45,8 +45,12 @@ static PROCESS_TABLE: LruHashMap<u32, ProcessInfo> = LruHashMap::with_max_entrie
 // Not LRU: silently evicting a classification would change verdicts.
 #[map]
 static IDENTITY: HashMap<u32, u64> = HashMap::with_max_entries(131072, 0);
+// Two banks: userspace fills the inactive one, then flips Config::policy_gen, so a
+// policy change is atomic for every decision (see docs/ARCHITECTURE.md).
 #[map]
-static POLICY: LpmTrie<PolicyKey, u32> = LpmTrie::with_max_entries(65536, BPF_F_NO_PREALLOC);
+static POLICY_0: LpmTrie<PolicyKey, u32> = LpmTrie::with_max_entries(65536, BPF_F_NO_PREALLOC);
+#[map]
+static POLICY_1: LpmTrie<PolicyKey, u32> = LpmTrie::with_max_entries(65536, BPF_F_NO_PREALLOC);
 #[map]
 static MODE: Array<Config> = Array::with_max_entries(1, 0);
 #[map]
@@ -123,9 +127,19 @@ fn identity_of(tgid: u32) -> Option<u64> {
     unsafe { IDENTITY.get(&tgid) }.copied()
 }
 
+/// LPM lookup in the bank selected by `generation` (read once per decision, so a decision
+/// never mixes banks).
 #[inline(always)]
-fn policy_lookup(prefix_len: u32, key: &PolicyKey) -> Option<u32> {
-    POLICY.get(&Key::new(prefix_len, *key)).copied()
+fn policy_lookup(generation: u32) -> impl Fn(u32, &PolicyKey) -> Option<u32> {
+    move |prefix_len, key| {
+        let k = Key::new(prefix_len, *key);
+        if generation % 2 == 0 {
+            POLICY_0.get(&k)
+        } else {
+            POLICY_1.get(&k)
+        }
+        .copied()
+    }
 }
 
 /// IPv6 address from four network-order u32 words as laid out in `bpf_sock*`.
@@ -328,7 +342,13 @@ fn on_sock_addr(
         port,
         addr,
     };
-    let decision = decide(&cfg, identity_of(tgid), &flow, true, policy_lookup);
+    let decision = decide(
+        &cfg,
+        identity_of(tgid),
+        &flow,
+        true,
+        policy_lookup(cfg.policy_gen),
+    );
     emit_net(&NetEvent {
         tgid,
         uid: bpf_get_current_uid_gid() as u32,
@@ -459,7 +479,13 @@ fn observe(
             flags: flags::OBSERVE_ONLY,
         }
     } else {
-        decide(&cfg, identity_of(tgid), &flow, false, policy_lookup)
+        decide(
+            &cfg,
+            identity_of(tgid),
+            &flow,
+            false,
+            policy_lookup(cfg.policy_gen),
+        )
     };
     decision.flags |= extra;
     emit_net(&NetEvent {
@@ -611,7 +637,13 @@ fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
     // The event reports the remote port; policy matches on the local (service) port.
     flow_for_event.port = dport;
     let cfg = config();
-    let mut decision = decide(&cfg, identity_of(tgid), &flow, false, policy_lookup);
+    let mut decision = decide(
+        &cfg,
+        identity_of(tgid),
+        &flow,
+        false,
+        policy_lookup(cfg.policy_gen),
+    );
     decision.flags |= extra;
     emit_net(&NetEvent {
         tgid,

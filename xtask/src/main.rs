@@ -52,6 +52,9 @@ enum Task {
         /// nexwardend binary (default: <target>/debug/nexwardend).
         #[arg(long)]
         agent: Option<PathBuf>,
+        /// nexwarden CLI binary (default: next to the agent).
+        #[arg(long)]
+        cli: Option<PathBuf>,
     },
     /// Run integration-test inside a QEMU guest (default: Ubuntu 22.04, kernel 5.15).
     VmTest {
@@ -150,15 +153,24 @@ fn main() -> anyhow::Result<()> {
             "--ignored",
             "--nocapture",
         ]),
-        Task::IntegrationTest { no_build, agent } => {
+        Task::IntegrationTest {
+            no_build,
+            agent,
+            cli,
+        } => {
             if !no_build {
-                cargo(&["build", "-p", "nexwarden-agent"])?;
+                cargo(&["build", "-p", "nexwarden-agent", "-p", "nexwarden-cli"])?;
             }
             let agent = agent.unwrap_or_else(|| target_dir().join("debug/nexwardend"));
+            let cli = cli.unwrap_or_else(|| agent.with_file_name("nexwarden"));
             #[cfg(target_os = "linux")]
-            return integration::run(&agent);
+            return integration::run(&agent, &cli);
             #[cfg(not(target_os = "linux"))]
-            bail!("integration-test needs Linux (agent: {})", agent.display())
+            bail!(
+                "integration-test needs Linux (agent: {}, cli: {})",
+                agent.display(),
+                cli.display()
+            )
         }
         Task::VmTest {
             image,
@@ -176,6 +188,8 @@ fn main() -> anyhow::Result<()> {
                         t,
                         "-p",
                         "nexwarden-agent",
+                        "-p",
+                        "nexwarden-cli",
                         "-p",
                         "xtask",
                     ])?;

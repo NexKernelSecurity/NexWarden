@@ -11,13 +11,14 @@ use std::{
 use anyhow::Context as _;
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Array, HashMap, MapData},
+    maps::{Array, HashMap, LpmTrie, MapData, lpm_trie::Key as LpmKey},
     programs::{
         CgroupAttachMode, CgroupSock, CgroupSockAddr, TracePoint,
         links::{FdLink, PinnedLink},
     },
 };
-use nexwarden_common::{Config as KernelConfig, ProcessInfo, action, maps, mode};
+use nexwarden_common::{Config as KernelConfig, PolicyKey, ProcessInfo, action, maps, mode};
+use nexwarden_policy::compile::Entry;
 use tracing::{info, warn};
 
 use crate::{
@@ -35,7 +36,7 @@ const TRACEPOINTS: &[(&str, &str, &str, bool)] = &[
     ("nw_socket", "syscalls", "sys_enter_socket", false), // AF_PACKET only; optional
 ];
 const SOCK_ADDR: &[&str] = &["nw_connect4", "nw_connect6", "nw_sendmsg4", "nw_sendmsg6"];
-const PINNED_MAPS: &[&str] = &[maps::IDENTITY, maps::POLICY, maps::MODE];
+const PINNED_MAPS: &[&str] = &[maps::IDENTITY, maps::POLICY_0, maps::POLICY_1, maps::MODE];
 // bpf_link_create (5.7+) rejects non-zero flags for cgroups; cgroup links always
 // coexist with other programs, so "Single" here does not exclude anyone.
 const LINK_MODE: CgroupAttachMode = CgroupAttachMode::Single;
@@ -61,6 +62,8 @@ pub fn kernel_config(cfg: &Config) -> KernelConfig {
             UnknownAction::Allow => action::ALLOW,
             UnknownAction::Deny => action::DENY,
         },
+        // Set by the policy engine when it installs a policy.
+        ..KernelConfig::default()
     }
 }
 
@@ -248,14 +251,21 @@ impl Kernel {
 pub struct AyaMaps {
     identity: HashMap<MapData, u32, u64>,
     table: HashMap<MapData, u32, ProcessInfo>,
+    mode: Array<MapData, KernelConfig>,
+    banks: [LpmTrie<MapData, PolicyKey, u32>; 2],
 }
 
 impl AyaMaps {
-    /// Takes the maps out of the loaded object.
+    /// Takes the maps out of the loaded object (after pinning).
     pub fn take(k: &mut Kernel) -> anyhow::Result<Self> {
         Ok(Self {
             identity: HashMap::try_from(k.take_map(maps::IDENTITY)?)?,
             table: HashMap::try_from(k.take_map(maps::PROCESS_TABLE)?)?,
+            mode: Array::try_from(k.take_map(maps::MODE)?)?,
+            banks: [
+                LpmTrie::try_from(k.take_map(maps::POLICY_0)?)?,
+                LpmTrie::try_from(k.take_map(maps::POLICY_1)?)?,
+            ],
         })
     }
 }
@@ -269,6 +279,24 @@ impl crate::identity::KernelMaps for AyaMaps {
     }
     fn clear_identity(&mut self, tgid: u32) -> anyhow::Result<()> {
         Ok(self.identity.remove(&tgid)?)
+    }
+    fn config(&self) -> anyhow::Result<KernelConfig> {
+        Ok(self.mode.get(&0, 0)?)
+    }
+    fn set_config(&mut self, c: &KernelConfig) -> anyhow::Result<()> {
+        Ok(self.mode.set(0, c, 0)?)
+    }
+    fn clear_policy_bank(&mut self, generation: u32) -> anyhow::Result<usize> {
+        let bank = &mut self.banks[(generation % 2) as usize];
+        let keys: Vec<_> = bank.keys().collect::<Result<_, _>>()?;
+        for k in &keys {
+            bank.remove(k)?;
+        }
+        Ok(keys.len())
+    }
+    fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()> {
+        let bank = &mut self.banks[(generation % 2) as usize];
+        Ok(bank.insert(&LpmKey::new(e.prefix_len, e.key.key()), &e.action, 0)?)
     }
     fn process(&self, tgid: u32) -> Option<Snapshot> {
         let p = self.table.get(&tgid, 0).ok()?;

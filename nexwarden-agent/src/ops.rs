@@ -34,6 +34,8 @@ pub struct Need {
     pub why: &'static str,
     /// Still needed after the programs are attached.
     pub at_runtime: bool,
+    /// The agent runs without it (a feature is disabled instead).
+    pub optional: bool,
 }
 
 /// Capabilities needed on kernel `v` (see docs/PRIVILEGES.md).
@@ -44,6 +46,7 @@ pub fn required(v: (u32, u32)) -> Vec<Need> {
             cap,
             why,
             at_runtime,
+            optional: false,
         })
     };
     if v >= (5, 8) {
@@ -86,6 +89,12 @@ pub fn required(v: (u32, u32)) -> Vec<Need> {
         "hash binaries and read container runtime state that are not readable by the agent's uid",
         true,
     );
+    n.push(Need {
+        cap: Capability::CAP_NET_RAW,
+        why: "open the AF_PACKET socket that learns DNS answers (dns.sniff); optional",
+        at_runtime: false,
+        optional: true,
+    });
     n
 }
 
@@ -93,7 +102,7 @@ pub fn required(v: (u32, u32)) -> Vec<Need> {
 pub fn check_caps(needs: &[Need]) -> anyhow::Result<()> {
     let missing: Vec<String> = needs
         .iter()
-        .filter(|n| !caps::has_cap(None, CapSet::Effective, n.cap).unwrap_or(false))
+        .filter(|n| !n.optional && !caps::has_cap(None, CapSet::Effective, n.cap).unwrap_or(false))
         .map(|n| format!("  {}: {}", n.cap, n.why))
         .collect();
     if !missing.is_empty() {
@@ -208,7 +217,8 @@ mod tests {
                 "CAP_PERFMON",
                 "CAP_NET_ADMIN",
                 "CAP_SYS_PTRACE",
-                "CAP_DAC_READ_SEARCH"
+                "CAP_DAC_READ_SEARCH",
+                "CAP_NET_RAW"
             ]
         );
         assert!(names((5, 10)).contains(&"CAP_SYS_RESOURCE".to_owned()));

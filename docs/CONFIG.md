@@ -58,6 +58,23 @@ level = "info"                              # tracing filter; RUST_LOG overrides
 
 [sink]
 stdout_events = false                       # one enriched JSON line per event on stdout
+
+[policy]
+# Policy YAML (docs/POLICY.md). Missing file = no policy: nothing is enforced beyond
+# unknown_action. Re-read on reload; a policy that fails to load keeps the old one.
+path = "/etc/nexwarden/policy.yaml"
+
+[dns]
+sniff = true                                # restart; learn answers from DNS responses (CAP_NET_RAW at start)
+resolv_conf = "/etc/resolv.conf"            # restart; nameservers for resolving policy names
+min_ttl_secs = 30                           # answers are kept at least this long (+5 min grace)
+max_ttl_secs = 3600                         # policy names are re-resolved at least this often
+
+[api]
+socket = "/run/nexwarden/api.sock"          # restart; local socket for the nexwarden CLI (0600)
+
+[learn]
+window_days = 7                             # default window of `policy generate` and `policy diff`
 ```
 
 ## Notes

@@ -41,9 +41,9 @@ exec > /dev/ttyS0 2>&1
 say() { echo "NWVM| $*"; }
 say "kernel $(uname -r)"
 say "btf $([ -e /sys/kernel/btf/vmlinux ] && echo yes || echo no), cgroup $(stat -fc %T /sys/fs/cgroup)"
-install -m 0755 /nw/nexwardend /nw/xtask /root/
+install -m 0755 /nw/nexwardend /nw/xtask /nw/nexwarden /root/
 for i in $(seq 30); do curl -s -o /dev/null --max-time 3 https://1.1.1.1 && break; sleep 2; done
-/root/xtask integration-test --no-build --agent /root/nexwardend 2>&1 | sed -u 's/^/NWVM| /'
+/root/xtask integration-test --no-build --agent /root/nexwardend --cli /root/nexwarden 2>&1 | sed -u 's/^/NWVM| /'
 rc=${PIPESTATUS[0]}
 
 # systemd smoke test of packaging/nexwardend.service: READY notification, the
@@ -202,7 +202,7 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
     )?;
     tool(&["curl"], "curl")?;
     tool(&["sha256sum"], "coreutils")?;
-    for bin in ["nexwardend", "xtask"] {
+    for bin in ["nexwardend", "xtask", "nexwarden"] {
         ensure!(
             o.bins.join(bin).exists(),
             "{} missing (build for {MUSL})",
@@ -231,7 +231,7 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
         "instance-id: nexwarden-vm-test\nlocal-hostname: nwvm\n",
     )?;
     fs::write(seed.join("run.sh"), RUN_SH)?;
-    for bin in ["nexwardend", "xtask"] {
+    for bin in ["nexwardend", "xtask", "nexwarden"] {
         fs::copy(o.bins.join(bin), seed.join(bin))?;
     }
     let unit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/nexwardend.service");

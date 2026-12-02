@@ -162,6 +162,7 @@ pub fn flag_names(f: u16) -> Vec<&'static str> {
         (flags::RAW_SOCKET, "raw_socket"),
         (flags::OBSERVE_ONLY, "observe_only"),
         (flags::NO_PROCESS, "no_process"),
+        (flags::UNCOVERED, "uncovered"),
     ]
     .into_iter()
     .filter(|(bit, _)| f & bit != 0)
@@ -209,6 +210,23 @@ mod tests {
         assert!(Event::decode(&buf[..40]).is_none());
         buf[..4].copy_from_slice(&99u32.to_ne_bytes());
         assert!(Event::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn every_kernel_flag_has_a_name() {
+        let all = (0..16)
+            .map(|b| 1u16 << b)
+            .filter(|b| *b != flags::TRUNCATED)
+            .fold(0, |a, b| a | b);
+        let defined = flags::UNKNOWN_IDENTITY
+            | flags::WOULD_DENY
+            | flags::AUDIT_RULE
+            | flags::NO_RULE
+            | flags::RAW_SOCKET
+            | flags::OBSERVE_ONLY
+            | flags::NO_PROCESS
+            | flags::UNCOVERED;
+        assert_eq!(flag_names(all & defined).len(), 8);
     }
 
     #[test]

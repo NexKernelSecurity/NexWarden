@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 nexwarden-common = { workspace = true, features = ["user"] }
+nexwarden-policy = { workspace = true }
 anyhow = { workspace = true }
 aya = { workspace = true }
 caps = { workspace = true }

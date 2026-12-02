@@ -4,62 +4,23 @@
 //! Classify stage: process identity, stable `identity_id`, and publishing
 //! `tgid -> identity_id` into the kernel `IDENTITY` map.
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use nexwarden_common::Config as KernelConfig;
+use nexwarden_policy::{ProcessIdentity, compile::Entry, identity::AGENT_IDENTITY};
+use serde::Serialize;
 
 use crate::{
     cache::BoundedMap,
     enrich::{Enricher, ProcessRecord, Snapshot, cgroup::stable_unit},
 };
 
-/// What makes two processes "the same program" for policy purposes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ProcessIdentity {
-    /// Executable path (`comm:<name>` when unknown).
-    pub exe: String,
-    /// SHA-256 of the binary (absent for partial records).
-    pub sha256: Option<String>,
-    /// Long-lived systemd service, if any.
-    pub unit: Option<String>,
-    /// Container image, if any.
-    pub container_image: Option<String>,
-}
-
-impl ProcessIdentity {
-    /// Identity of an enriched process.
-    pub fn of(r: &ProcessRecord) -> Self {
-        Self {
-            exe: r.exe.clone().unwrap_or_else(|| format!("comm:{}", r.comm)),
-            sha256: r.sha256.clone(),
-            unit: r.unit.as_deref().and_then(stable_unit).map(str::to_owned),
-            container_image: r.container.as_ref().and_then(|c| c.image.clone()),
-        }
-    }
-
-    /// Stable, non-zero 64-bit id: first 8 bytes of SHA-256 over a
-    /// length-prefixed encoding of the fields (versioned, so the encoding can change).
-    pub fn id(&self) -> u64 {
-        let mut h = Sha256::new();
-        h.update(b"nexwarden-identity-v1");
-        for f in [
-            Some(&self.exe),
-            self.sha256.as_ref(),
-            self.unit.as_ref(),
-            self.container_image.as_ref(),
-        ] {
-            match f {
-                Some(s) => {
-                    h.update([1]);
-                    h.update((s.len() as u64).to_be_bytes());
-                    h.update(s.as_bytes());
-                }
-                None => h.update([0]),
-            }
-        }
-        let d = h.finalize();
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&d[..8]);
-        u64::from_be_bytes(b).max(1) // 0 means "unknown" in the kernel
+/// Identity of an enriched process: executable, hash, long-lived unit, image, user.
+pub fn identity_of(r: &ProcessRecord) -> ProcessIdentity {
+    ProcessIdentity {
+        exe: r.exe.clone().unwrap_or_else(|| format!("comm:{}", r.comm)),
+        sha256: r.sha256.clone(),
+        unit: r.unit.as_deref().and_then(stable_unit).map(str::to_owned),
+        container_image: r.container.as_ref().and_then(|c| c.image.clone()),
+        user: Some(r.user.clone().unwrap_or_else(|| r.uid.to_string())),
     }
 }
 
@@ -73,6 +34,14 @@ pub trait KernelMaps {
     fn clear_identity(&mut self, tgid: u32) -> anyhow::Result<()>;
     /// `PROCESS_TABLE[tgid]` as a snapshot.
     fn process(&self, tgid: u32) -> Option<Snapshot>;
+    /// `MODE[0]`.
+    fn config(&self) -> anyhow::Result<KernelConfig>;
+    /// Writes `MODE[0]` (one array update: atomic for the kernel's 4-byte reads).
+    fn set_config(&mut self, c: &KernelConfig) -> anyhow::Result<()>;
+    /// Empties the policy bank of `generation`; returns entries removed.
+    fn clear_policy_bank(&mut self, generation: u32) -> anyhow::Result<usize>;
+    /// Adds one entry to the policy bank of `generation`.
+    fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()>;
 }
 
 /// Result of classifying one process.
@@ -103,22 +72,33 @@ pub struct ClassifyStats {
 /// Classify stage.
 pub struct Classifier {
     by_exe: BoundedMap<String, (u64, ProcessIdentity)>,
+    /// The agent's own host pid (if known): mapped to [`AGENT_IDENTITY`].
+    agent_pid: Option<u32>,
     /// Counters.
     pub stats: ClassifyStats,
 }
 
 impl Classifier {
     /// Remembers the last full identity of up to `entries` executables.
-    pub fn new(entries: usize) -> Self {
+    pub fn new(entries: usize, agent_pid: Option<u32>) -> Self {
         Self {
             by_exe: BoundedMap::new(entries),
+            agent_pid,
             stats: ClassifyStats::default(),
         }
     }
 
     /// Computes the identity of a record.
     pub fn classify(&mut self, r: &ProcessRecord) -> Classified {
-        let identity = ProcessIdentity::of(r);
+        let identity = identity_of(r);
+        if Some(r.tgid) == self.agent_pid {
+            return Classified {
+                identity,
+                id: AGENT_IDENTITY,
+                partial: false,
+                inferred: false,
+            };
+        }
         if !r.partial && identity.sha256.is_some() {
             let id = identity.id();
             self.by_exe
@@ -182,7 +162,9 @@ impl Classifier {
 
 #[cfg(test)]
 pub mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
+
+    use nexwarden_policy::compile::PolicyKeyOrd;
 
     use super::*;
     use crate::{config, enrich::testfs::FakeHost};
@@ -193,6 +175,15 @@ pub mod tests {
         pub ids: HashMap<u32, u64>,
         pub table: HashMap<u32, Snapshot>,
         pub fail_writes: bool,
+        pub cfg: KernelConfig,
+        pub banks: [BTreeMap<(u32, PolicyKeyOrd), u32>; 2],
+    }
+
+    impl FakeMaps {
+        /// Entries of the bank the kernel currently uses.
+        pub fn active(&self) -> &BTreeMap<(u32, PolicyKeyOrd), u32> {
+            &self.banks[(self.cfg.policy_gen % 2) as usize]
+        }
     }
 
     impl KernelMaps for FakeMaps {
@@ -211,10 +202,28 @@ pub mod tests {
         fn process(&self, tgid: u32) -> Option<Snapshot> {
             self.table.get(&tgid).cloned()
         }
+        fn config(&self) -> anyhow::Result<KernelConfig> {
+            Ok(self.cfg)
+        }
+        fn set_config(&mut self, c: &KernelConfig) -> anyhow::Result<()> {
+            self.cfg = *c;
+            Ok(())
+        }
+        fn clear_policy_bank(&mut self, generation: u32) -> anyhow::Result<usize> {
+            let b = &mut self.banks[(generation % 2) as usize];
+            let n = b.len();
+            b.clear();
+            Ok(n)
+        }
+        fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()> {
+            self.banks[(generation % 2) as usize].insert((e.prefix_len, e.key), e.action);
+            Ok(())
+        }
     }
 
     fn setup() -> (FakeHost, Enricher) {
         let h = FakeHost::new();
+        h.file("etc/passwd", "root:x:0:0::/root:/bin/sh\n");
         h.process(
             10,
             1,
@@ -244,76 +253,61 @@ pub mod tests {
     }
 
     #[test]
-    fn identity_is_stable_and_field_sensitive() {
-        let a = ProcessIdentity {
-            exe: "/usr/bin/plcd".into(),
-            sha256: Some("ab".into()),
-            unit: None,
-            container_image: None,
-        };
-        assert_eq!(a.id(), a.clone().id());
-        let b = ProcessIdentity {
-            unit: Some("plcd.service".into()),
-            ..a.clone()
-        };
-        let c = ProcessIdentity {
-            sha256: Some("ac".into()),
-            ..a.clone()
-        };
-        assert!(a.id() != b.id() && a.id() != c.id() && a.id() != 0);
-        // Length prefixes: moving a byte between fields changes the id.
-        let d = ProcessIdentity {
-            exe: "/usr/bin/plc".into(),
-            sha256: Some("dab".into()),
-            ..a.clone()
-        };
-        assert_ne!(a.id(), d.id());
-    }
-
-    #[test]
-    fn session_scopes_do_not_split_identities() {
+    fn identity_includes_user_and_stable_unit_only() {
         let (_h, mut e) = setup();
-        let mut cl = Classifier::new(16);
+        let mut cl = Classifier::new(16, None);
         let svc = cl.classify(&e.enrich(10, &Snapshot::default()));
         let session = cl.classify(&e.enrich(11, &Snapshot::default()));
         assert_eq!(svc.identity.unit.as_deref(), Some("plcd.service"));
         assert_eq!(session.identity.unit, None);
+        assert_eq!(svc.identity.user.as_deref(), Some("root"));
         assert_eq!(svc.identity.sha256, session.identity.sha256);
+    }
+
+    #[test]
+    fn the_agent_itself_gets_the_reserved_identity() {
+        let (_h, mut e) = setup();
+        let mut cl = Classifier::new(16, Some(10));
+        assert_eq!(
+            cl.classify(&e.enrich(10, &Snapshot::default())).id,
+            AGENT_IDENTITY
+        );
+        assert_ne!(
+            cl.classify(&e.enrich(11, &Snapshot::default())).id,
+            AGENT_IDENTITY
+        );
     }
 
     #[test]
     fn partial_records_inherit_the_last_full_identity_of_their_exe() {
         let (h, mut e) = setup();
-        let mut cl = Classifier::new(16);
+        let mut cl = Classifier::new(16, None);
         let full = cl.classify(&e.enrich(10, &Snapshot::default()));
         h.kill(10);
         let exe = h.path("usr/bin/plcd").display().to_string();
-        let gone = e.enrich(
+        let c = cl.classify(&e.enrich(
             10,
             &Snapshot {
                 filename: Some(exe),
                 ..Snapshot::default()
             },
-        );
-        let c = cl.classify(&gone);
+        ));
         assert!(c.partial && c.inferred);
         assert_eq!(c.id, full.id);
-        // A never-seen binary gets its own partial identity.
-        let other = e.enrich(
+        let c = cl.classify(&e.enrich(
             99,
             &Snapshot {
                 filename: Some("/tmp/x".into()),
                 ..Snapshot::default()
             },
-        );
-        let c = cl.classify(&other);
+        ));
         assert!(c.partial && !c.inferred && c.identity.sha256.is_none());
     }
 
     #[test]
     fn publish_rules() {
         let (h, mut e) = setup();
-        let mut cl = Classifier::new(16);
+        let mut cl = Classifier::new(16, None);
         let mut maps = FakeMaps::default();
         let r = e.enrich(10, &Snapshot::default());
         let c = cl.classify(&r);

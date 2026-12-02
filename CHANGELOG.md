@@ -6,6 +6,16 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- Policies (`nexwarden-policy`, docs/POLICY.md):
+  - **Format:** YAML `nexwarden/v1` with process selectors (exe/unit/image globs, sha256, user), permissions (direction, protocol, CIDR or DNS name, ports and ranges) and `include` of rule packs.
+  - **Validation:** strict parsing with `file:line:column` errors, a JSON Schema generated from the Rust types, and a lint pass (any-address allows, shadowed and overlapping rules).
+  - **Compiler:** compiles to the kernel policy trie, proven equal to the reference semantics by a property test.
+- Kernel: two policy banks selected by `MODE.policy_gen` (atomic installs), per-identity coverage markers, `default_action` for identities no rule covers (flag `uncovered`).
+- `nexwardend`: policy engine (load on start and on SIGHUP, install into the inactive bank, reinstall for newly seen covered identities), `dns:` resolution with TTL refresh, learning DNS answers from responses (AF_PACKET + classic BPF filter), a stored DNS-name table, and a local API socket.
+- Identities now include the user. The agent uses a reserved identity, allowed DNS to its nameservers.
+- `nexwarden` CLI: `policy validate`, `policy schema`, `policy generate` (minimal readable policy from learned flows: port ranges, prefix collapsing, DNS names, first/last-seen comments; golden-file tested), `policy diff` (what a policy would block, from the last N days; exit 2 if anything), `status`.
+- End-to-end test in `integration-test`/`vm-test`: learn 60 s, generate, validate, diff, enforce; learned traffic passes, a new destination from the same binary gets EPERM.
+
 - `nexwardend` daemon pipeline:
   - **Reader:** a ring buffer reader task feeds a bounded channel; when it's full, events are dropped and counted, never waited on.
   - **Enrich:** exe, SHA-256 (cached per device/inode/mtime/size), args with truncation and redaction, users and groups, systemd unit, container (docker/containerd/CRI-O/podman) and Kubernetes pod, and a 5-level parent chain. Short-lived processes fall back to exec-time data, marked partial.

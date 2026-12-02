@@ -3,7 +3,8 @@
 Status:
 - **Kernel side:** implemented. That covers process tracking, socket hooks, the in-kernel decision and event transport.
 - **Daemon (`nexwardend`):** implemented. It enriches, classifies (writing `IDENTITY`), aggregates flows, keeps a decision log, and handles reload, watchdog and fail-open.
-- **Still to come:** policy generation from the learned flows, the CLI/API, and remote export.
+- **Policy:** implemented. YAML policies (docs/POLICY.md) are compiled into the kernel atomically, `dns:` names are resolved and learned, and the `nexwarden` CLI validates, generates and diffs policies through the agent's local API.
+- **Still to come:** remote export and a management plane.
 
 ```mermaid
 flowchart LR
@@ -67,8 +68,8 @@ Inbound attribution: the SYN_RECV → ESTABLISHED transition runs in softirq con
 | `DROPS` | per-CPU array[1] | — → u64 events lost to a full ring buffer | kernel |
 | `PROCESS_TABLE` | LRU hash, 64 Ki | tgid → `ProcessInfo` | kernel |
 | `IDENTITY` | hash, 128 Ki (not LRU: eviction would change verdicts) | tgid → identity_id | userspace; kernel copies it on fork and clears it on exec and exit |
-| `POLICY` | LPM trie, 64 Ki | `PolicyKey` → action | userspace |
-| `MODE` | array[1] | `Config { mode, unknown_action }` | userspace |
+| `POLICY_0`, `POLICY_1` | LPM tries, 64 Ki each (two banks) | `PolicyKey` → action | userspace (the inactive bank only) |
+| `MODE` | array[1] | `Config { mode, unknown_action, default_action, policy_gen }` | userspace |
 | `LISTENERS` | LRU hash, 16 Ki | TCP port → `ListenerInfo` | kernel |
 | `SCRATCH` | per-CPU array[1] | `ProcessInfo` build buffer (too big for the stack) | kernel |
 
@@ -79,12 +80,35 @@ All shared types live in `nexwarden-common` with size, alignment and offset asse
 `nexwarden_common::decide` is shared by the kernel and the host unit tests:
 
 1. If there's no `IDENTITY` entry, use `Config::unknown_action` (default allow) and flag the event `unknown_identity`.
-2. Otherwise do LPM lookups in this order: (protocol, port), then (protocol, any port), then (any protocol, any port). Within each, the longest address prefix wins. If nothing matches, the result is an implicit deny, flagged `no_rule`.
-3. `would_deny` is flagged whenever the policy says deny. The verdict is deny only in `enforce` mode, and only on hooks that can enforce (connect and sendmsg). `learn` and `audit` always allow.
+2. Otherwise do LPM lookups, in the bank `policy_gen` selects, in this order: (protocol, port), then (protocol, any port), then (any protocol, any port). Within each, the longest address prefix wins.
+3. If nothing matches, look up the identity's coverage marker (reserved protocol 255). If it exists, the policy covers this identity but doesn't permit the flow: deny, flagged `no_rule`. If it doesn't, the policy doesn't cover the identity: `Config::default_action`, flagged `uncovered`.
+4. `would_deny` is flagged whenever the policy says deny. The verdict is deny only in `enforce` mode, and only on hooks that can enforce (connect and sendmsg). `learn` and `audit` always allow.
 
 `PolicyKey` is `identity (8 bytes BE) | protocol | direction | port (BE) | address (16 bytes)`: byte arrays only, so there's no padding after the LPM `prefixlen`. IPv4 is stored IPv4-mapped (`::ffff:a.b.c.d`), so an IPv4 /24 rule has prefix length `96 + 96 + 24`. Direction is part of the key so inbound and outbound rules never collide. The port is the remote port for outbound and the local (service) port for inbound.
 
-Zeroed `MODE` (learn, unknown = allow) is fail-open by design.
+Zeroed `MODE` (learn, unknown = allow, uncovered = allow, bank 0) is fail-open by design.
+
+## Policy installation (atomic updates)
+
+`nexwardend` compiles the YAML policy (`nexwarden-policy`) for every identity it has seen and installs it in four steps:
+1. Empty the inactive bank.
+2. Fill it.
+3. Write `MODE` once with the new `default_action` and `policy_gen + 1`.
+4. Leave the old bank untouched until the next install empties it.
+
+A decision reads `MODE` once and uses one bank throughout, so it sees either the whole old policy or the whole new one.
+
+**Why two banks and a generation, not a map of maps.** aya-ebpf has no map-of-maps type, and an outer-map swap also needs inner-map lifetime handling. A single 16-byte array write is atomic for the kernel's 4-byte field reads, and works on every supported kernel. The cost: up to twice the entries while switching, and a stray decision on the old bank right at the flip (the result is the old policy, which is exactly what it was until then).
+
+**Compilation.** The YAML semantics are "any matching permission of the covering rules allows; allow beats audit". The kernel lookup, by contrast, stops at the first bucket with a hit. So the compiler gives each bucket the narrower prefixes contributed by the less specific buckets, and gives every entry the strongest action of all permissions covering it. A property test checks this against the reference semantics (`nexwarden_policy::eval`) on 10,000 random policies. The test was itself checked by planting compiler bugs, which it caught.
+
+**New identities.** A newly classified identity that the policy selects triggers a reinstall before its `IDENTITY` entry is written. The startup scan collects everything first and installs once.
+
+**DNS.** `dns:` targets come from the agent's own lookups (resolv.conf nameservers, TTL-driven refresh) and, with `dns.sniff`, from DNS responses seen through a BPF-filtered AF_PACKET socket. A new address of a policy name schedules a reinstall, debounced to at most one per second. Limits are in docs/POLICY.md.
+
+## Local API and CLI
+
+`nexwardend` serves a unix socket (`api.socket`, mode 0600, one JSON request and one JSON answer per connection). `status` returns the mode, the installed policy and metrics. `export` returns identities, flows and DNS answers from the store; redb permits concurrent readers, so the API thread reads while the pipeline writes. The `nexwarden` CLI uses it for `status`, `policy generate` and `policy diff`; `policy validate` and `policy schema` work offline.
 
 ## Events (JSON lines on stdout)
 

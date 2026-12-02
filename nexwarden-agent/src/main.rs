@@ -14,8 +14,10 @@
 //! The main task owns signals (SIGHUP reload, SIGTERM/SIGINT shutdown), the systemd
 //! watchdog, periodic metrics and the kernel programs' lifetime.
 
+mod api;
 mod cache;
 mod config;
+mod dns;
 mod enrich;
 mod events;
 mod identity;
@@ -23,6 +25,7 @@ mod kernel;
 mod metrics;
 mod ops;
 mod pipeline;
+mod policy;
 mod store;
 mod tracefs;
 
@@ -190,6 +193,21 @@ async fn run(
     let kv = ops::kernel_version()?;
     let needs = ops::required(kv);
     ops::check_caps(&needs)?;
+    // The DNS sniffer needs CAP_NET_RAW only to open its socket, so it is opened
+    // before capabilities are dropped; without it, dns: rules still resolve.
+    let sniffer = if cfg.dns.sniff {
+        match dns::open_sniffer() {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                warn!(
+                    "DNS response sniffing disabled ({e}); dns: rules use the agent's own lookups only"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     if kv < (5, 11) {
         ops::raise_memlock()?;
     }
@@ -203,9 +221,6 @@ async fn run(
     let dropped = ops::drop_caps(&needs).context("dropping capabilities")?;
     info!(kernel = %format!("{}.{}", kv.0, kv.1), dropped = ?dropped, kept = ?needs.iter().filter(|n| n.at_runtime).map(|n| n.cap).collect::<Vec<_>>(), "capabilities reduced to the runtime set");
 
-    let mut mode_map = aya::maps::Array::<MapData, nexwarden_common::Config>::try_from(
-        k.take_map(nexwarden_common::maps::MODE)?,
-    )?;
     let drops = PerCpuArray::<MapData, u64>::try_from(k.take_map(nexwarden_common::maps::DROPS)?)?;
     let ring = RingBuf::try_from(k.take_map(nexwarden_common::maps::EVENTS)?)?;
     // SAFETY: the AsyncFd owns the RingBuf, which owns its map fd for its whole
@@ -225,10 +240,37 @@ async fn run(
     let (tx, rx) = sync_channel::<Event>(cfg.agent.channel_capacity);
     let heartbeat = Arc::new(AtomicU64::new(events::monotonic_ns()));
 
+    // DNS: our own lookups of policy names, and answers seen on the wire.
+    let (dns_tx, dns_rx) = sync_channel::<dns::Update>(4096);
+    let nameservers = dns::nameservers(&cfg.dns.resolv_conf);
+    let policy_names = Arc::new(std::sync::Mutex::new(Vec::new()));
+    dns::spawn_resolver(
+        Arc::clone(&policy_names),
+        nameservers.clone(),
+        cfg.dns.min_ttl_secs,
+        cfg.dns.max_ttl_secs,
+        dns_tx.clone(),
+    )?;
+    if let Some(fd) = sniffer {
+        dns::spawn_sniffer(fd, dns_tx)?;
+        info!("learning DNS answers from responses on the wire");
+    }
+    let engine = policy::Engine::new(&cfg, &nameservers, policy_names);
+    let api_shared = api::Shared {
+        store: store.reader(),
+        policy: Arc::clone(&engine.status),
+        metrics: Arc::clone(&metrics),
+        cfg: cfg_rx.clone(),
+    };
+    api::serve(&cfg.api.socket, api_shared)
+        .with_context(|| format!("API socket {}", cfg.api.socket.display()))?;
+
     let pipeline = {
         let enricher = enrich::Enricher::new(&cfg.enrich, trusted);
         let out: Box<dyn std::io::Write + Send> =
             Box::new(std::io::LineWriter::new(std::io::stdout()));
+        // Our own pid only means something to the kernel if /proc is the host's.
+        let agent_pid = trusted.then(std::process::id);
         let mut p = pipeline::Pipeline::new(
             shared,
             enricher,
@@ -236,11 +278,15 @@ async fn run(
             maps,
             Arc::clone(&metrics),
             Some(out),
-        );
+            engine,
+        )
+        .with_agent_pid(agent_pid)
+        .with_dns(dns_rx);
         let (hb, scan) = (Arc::clone(&heartbeat), cfg.enrich.startup_scan);
         std::thread::Builder::new()
             .name("pipeline".into())
             .spawn(move || {
+                p.load_policy();
                 if scan {
                     let n = p.startup_scan();
                     info!(processes = n, "startup scan classified running processes");
@@ -290,9 +336,10 @@ async fn run(
                         applied.enrich.process_cache_entries = cfg.enrich.process_cache_entries;
                         applied.enrich.hash_cache_entries = cfg.enrich.hash_cache_entries;
                         applied.log.format = cfg.log.format;
-                        if let Err(e) = mode_map.set(0, &kernel::kernel_config(&applied), 0) {
-                            error!("writing MODE failed: {e}");
-                        }
+                        applied.dns.sniff = cfg.dns.sniff;
+                        applied.dns.resolv_conf.clone_from(&cfg.dns.resolv_conf);
+                        applied.api.clone_from(&cfg.api);
+                        // The pipeline writes MODE and re-reads the policy file.
                         if let Err(e) = log.reload(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&applied.log.level))) {
                             error!("log level reload failed: {e}");
                         }

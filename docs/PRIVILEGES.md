@@ -11,6 +11,7 @@
 | `CAP_NET_ADMIN` | Loading `cgroup/sock_addr` and `cgroup/sock_create` programs and linking them to the root cgroup. | no |
 | `CAP_SYS_PTRACE` | Reading `/proc/<pid>/exe` of processes owned by other users or holding capabilities the agent lacks. The kernel applies a ptrace-read check to that link. Opening it to hash the running binary goes through the same check. | yes |
 | `CAP_DAC_READ_SEARCH` | Hashing binaries the agent's uid cannot read (for example `0700` programs owned by service users), and reading container runtime state (`/var/lib/docker`, `/run/containerd`) on hosts that restrict it. | yes |
+| `CAP_NET_RAW` (optional) | Opening the AF_PACKET socket that learns DNS answers for `dns:` rules (`dns.sniff`). It's only needed to create the socket. Without it the agent starts anyway and `dns:` rules rely on its own lookups. | no |
 
 So the runtime set is `CAP_BPF`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. The startup log line `capabilities reduced to the runtime set` lists what was dropped.
 
@@ -19,14 +20,15 @@ So the runtime set is `CAP_BPF`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. The
 - **`CAP_SYS_ADMIN`** is only needed before Linux 5.8, which split `CAP_BPF` and `CAP_PERFMON` out of it. The check would require it on such a kernel, but 5.15 is the supported minimum.
 - **`CAP_SYS_RESOURCE`** is only needed before 5.11. Those kernels charge BPF memory to `RLIMIT_MEMLOCK`, which the agent then raises (`setrlimit`). From 5.11, BPF memory is charged to the memory cgroup instead. On 5.8–5.10 the check requires it; on 5.15+ it doesn't.
 - **`CAP_DAC_OVERRIDE`** isn't needed: everything the agent writes (`/var/lib/nexwarden`, `/sys/fs/bpf/nexwarden`) is owned by uid 0.
-- **`CAP_NET_RAW`** and others aren't needed: the agent opens no network sockets.
+- **Other network capabilities** aren't needed: the agent only makes plain DNS queries to the configured nameservers (to resolve `dns:` rule names) and listens on a local unix socket for the CLI.
 
 ## systemd unit
 
 `packaging/nexwardend.service` sets:
-- `CapabilityBoundingSet` to exactly the five capabilities above, with `NoNewPrivileges=yes`.
+- `CapabilityBoundingSet` to exactly the six capabilities above, with `NoNewPrivileges=yes`.
 - `ProtectSystem=strict`, with writes allowed only to `/sys/fs/bpf` and the `StateDirectory`.
-- `RestrictAddressFamilies=AF_UNIX`, since `sd_notify` is the only socket it uses.
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET`: sd_notify and the CLI socket, DNS lookups for `dns:` rules, and the DNS sniffer.
+- `RuntimeDirectory=nexwarden` (mode 0700), holding the CLI socket (mode 0600).
 - `Type=notify` with `WatchdogSec=30`.
 
 The agent sends the watchdog ping only while the pipeline thread is making progress and the ring buffer reader is alive. A wedged pipeline is therefore restarted by systemd instead of silently dropping events.
@@ -43,4 +45,4 @@ Arguments are redacted (`enrich.redact_keys`) before they are logged or stored.
 **Cannot**, after attach:
 - load new programs or attach new hooks: it has no `CAP_PERFMON` or `CAP_NET_ADMIN` left;
 - change file ownership or override write permissions on files it doesn't own;
-- open network connections.
+- open network connections other than DNS queries to the configured nameservers. While a policy is installed, the kernel enforces that too: the agent's reserved identity is allowed only DNS to those nameservers.

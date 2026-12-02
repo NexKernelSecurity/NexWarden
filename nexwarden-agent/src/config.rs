@@ -28,6 +28,14 @@ pub struct Config {
     pub log: Log,
     /// Event output.
     pub sink: Sink,
+    /// Policy file.
+    pub policy: PolicyCfg,
+    /// DNS for `dns:` rules.
+    pub dns: Dns,
+    /// Local API (CLI) socket.
+    pub api: Api,
+    /// Learning window.
+    pub learn: Learn,
 }
 
 /// Operating mode written to the kernel `MODE` map.
@@ -249,6 +257,78 @@ pub struct Sink {
     pub stdout_events: bool,
 }
 
+/// `[policy]`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyCfg {
+    /// Policy YAML; a missing file means "no policy" (every identity uncovered,
+    /// default allow). Re-read on SIGHUP.
+    pub path: PathBuf,
+}
+
+impl Default for PolicyCfg {
+    fn default() -> Self {
+        Self {
+            path: "/etc/nexwarden/policy.yaml".into(),
+        }
+    }
+}
+
+/// `[dns]`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dns {
+    /// Learn answers from DNS responses on the wire (AF_PACKET; needs CAP_NET_RAW at start).
+    pub sniff: bool,
+    /// Nameservers for resolving policy names.
+    pub resolv_conf: PathBuf,
+    /// Lower bound on how long an answer is kept (seconds).
+    pub min_ttl_secs: u32,
+    /// Upper bound between refreshes of a policy name (seconds).
+    pub max_ttl_secs: u32,
+}
+
+impl Default for Dns {
+    fn default() -> Self {
+        Self {
+            sniff: true,
+            resolv_conf: "/etc/resolv.conf".into(),
+            min_ttl_secs: 30,
+            max_ttl_secs: 3600,
+        }
+    }
+}
+
+/// `[api]`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Api {
+    /// Unix socket for the `nexwarden` CLI (mode 0600).
+    pub socket: PathBuf,
+}
+
+impl Default for Api {
+    fn default() -> Self {
+        Self {
+            socket: "/run/nexwarden/api.sock".into(),
+        }
+    }
+}
+
+/// `[learn]`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Learn {
+    /// Days of observed flows `nexwarden policy generate` / `diff` use by default.
+    pub window_days: u32,
+}
+
+impl Default for Learn {
+    fn default() -> Self {
+        Self { window_days: 7 }
+    }
+}
+
 impl Config {
     /// Reads and validates `path`; a missing file yields the defaults (`false`).
     pub fn load(path: &Path) -> anyhow::Result<(Self, bool)> {
@@ -278,6 +358,9 @@ impl Config {
             ("agent.pin_dir", &a.pin_dir),
             ("agent.cgroup", &a.cgroup),
             ("enrich.host_root", &self.enrich.host_root),
+            ("policy.path", &self.policy.path),
+            ("dns.resolv_conf", &self.dns.resolv_conf),
+            ("api.socket", &self.api.socket),
         ] {
             ensure!(
                 p.is_absolute(),
@@ -328,6 +411,14 @@ impl Config {
             self.flows.max_age_days >= 1 && self.decisions.max_age_days >= 1,
             "max_age_days must be >= 1"
         );
+        ensure!(
+            self.dns.min_ttl_secs >= 1 && self.dns.min_ttl_secs <= self.dns.max_ttl_secs,
+            "dns.min_ttl_secs must be >= 1 and <= dns.max_ttl_secs"
+        );
+        ensure!(
+            self.learn.window_days >= 1,
+            "learn.window_days must be >= 1"
+        );
         if let Err(e) = tracing_subscriber::EnvFilter::try_new(&self.log.level) {
             bail!("log.level {:?} is not a valid filter: {e}", self.log.level);
         }
@@ -360,6 +451,12 @@ impl Config {
                 self.enrich.hash_cache_entries != new.enrich.hash_cache_entries,
             ),
             ("log.format", self.log.format != new.log.format),
+            ("dns.sniff", self.dns.sniff != new.dns.sniff),
+            (
+                "dns.resolv_conf",
+                self.dns.resolv_conf != new.dns.resolv_conf,
+            ),
+            ("api.socket", self.api.socket != new.api.socket),
         ];
         checks
             .into_iter()

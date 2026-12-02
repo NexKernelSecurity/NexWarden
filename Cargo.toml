@@ -47,6 +47,11 @@ redb = { version = "5.0", default-features = false, features = ["std"] }
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 tempfile = { version = "3", default-features = false }
+schemars = { version = "1.2", default-features = false, features = ["std", "derive"] }
+serde_yaml_ng = { version = "0.10", default-features = false }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+nexwarden-policy = { path = "nexwarden-policy", version = "0.1.0" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

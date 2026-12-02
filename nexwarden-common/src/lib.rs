@@ -27,8 +27,18 @@ pub mod maps {
     pub const PROCESS_TABLE: &str = "PROCESS_TABLE";
     /// `tgid -> identity_id`, written by userspace.
     pub const IDENTITY: &str = "IDENTITY";
-    /// LPM trie `PolicyKey -> action`.
-    pub const POLICY: &str = "POLICY";
+    /// LPM trie `PolicyKey -> action`, bank 0 (active when `Config::policy_gen` is even).
+    pub const POLICY_0: &str = "POLICY_0";
+    /// LPM trie `PolicyKey -> action`, bank 1 (active when `Config::policy_gen` is odd).
+    pub const POLICY_1: &str = "POLICY_1";
+    /// The bank `generation` selects.
+    pub const fn policy_bank(generation: u32) -> &'static str {
+        if generation.is_multiple_of(2) {
+            POLICY_0
+        } else {
+            POLICY_1
+        }
+    }
     /// Single-entry array holding [`Config`](super::Config).
     pub const MODE: &str = "MODE";
     /// `local TCP port -> ListenerInfo`.
@@ -122,6 +132,8 @@ pub mod flags {
     pub const NO_PROCESS: u16 = 1 << 6;
     /// Exec filename was truncated to [`PATH_LEN`](super::PATH_LEN).
     pub const TRUNCATED: u16 = 1 << 7;
+    /// Identity known but not covered by the policy: `Config::default_action` applied.
+    pub const UNCOVERED: u16 = 1 << 8;
 }
 
 /// Address families as the kernel numbers them.
@@ -146,9 +158,12 @@ pub mod proto {
     pub const UDP: u8 = 17;
     /// ICMPv6.
     pub const ICMPV6: u8 = 58;
+    /// Reserved: the per-identity "covered by the policy" marker entry.
+    pub const MARKER: u8 = 255;
 }
 
-/// `MODE[0]`. All-zero is a valid, fail-open default (learn, unknown = allow).
+/// `MODE[0]`. All-zero is a valid, fail-open default (learn, unknown = allow,
+/// uncovered = allow, bank 0).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
@@ -156,6 +171,11 @@ pub struct Config {
     pub mode: u32,
     /// Action for processes without an `IDENTITY` entry; one of [`action`].
     pub unknown_action: u32,
+    /// Action for identities the policy does not cover (no marker entry); one of [`action`].
+    pub default_action: u32,
+    /// Policy generation; its parity selects the active bank ([`maps::policy_bank`]).
+    /// Userspace fills the inactive bank, then bumps this in one array write.
+    pub policy_gen: u32,
 }
 
 /// `PROCESS_TABLE` value. Also embedded in [`ExecEvent`].
@@ -318,6 +338,17 @@ impl PolicyKey {
     }
 }
 
+impl PolicyKey {
+    /// The "identity is covered by the policy" marker: matches every address of
+    /// `identity` under the reserved [`proto::MARKER`] protocol.
+    pub const fn marker(identity: u64) -> (u32, Self) {
+        (
+            POLICY_FIXED_BITS,
+            Self::new(identity, proto::MARKER, 0, 0, [0; 16]),
+        )
+    }
+}
+
 /// Converts an IPv4 prefix length to the IPv4-mapped IPv6 prefix length.
 pub const fn ipv4_prefix(bits: u32) -> u32 {
     96 + if bits > 32 { 32 } else { bits }
@@ -356,8 +387,10 @@ pub struct Decision {
 ///
 /// Rule precedence: exact (protocol, port), then (protocol, any port), then
 /// (any protocol, any port); within each the longest address prefix wins.
-/// A known identity with no matching rule is an implicit deny. Denies only take
-/// effect when `cfg.mode == ENFORCE` and the hook can enforce.
+/// A covered identity (one with a [`PolicyKey::marker`] entry) with no matching
+/// rule is denied; an identity the policy does not cover gets
+/// `cfg.default_action`. Denies only take effect when `cfg.mode == ENFORCE` and the
+/// hook can enforce.
 #[inline(always)]
 pub fn decide<F>(
     cfg: &Config,
@@ -392,8 +425,18 @@ where
             match found {
                 Some(a) => a,
                 None => {
-                    fl |= flags::NO_RULE;
-                    action::DENY
+                    let (_, marker) = PolicyKey::marker(id);
+                    let probe = PolicyKey {
+                        addr: flow.addr,
+                        ..marker
+                    };
+                    if lookup(POLICY_FULL_BITS, &probe).is_some() {
+                        fl |= flags::NO_RULE;
+                        action::DENY
+                    } else {
+                        fl |= flags::UNCOVERED;
+                        cfg.default_action
+                    }
                 }
             }
         }
@@ -434,7 +477,7 @@ mod tests {
 
     #[test]
     fn layouts_are_stable() {
-        assert_eq!((size_of::<Config>(), align_of::<Config>()), (8, 4));
+        assert_eq!((size_of::<Config>(), align_of::<Config>()), (16, 4));
         assert_eq!(
             (size_of::<EventHeader>(), align_of::<EventHeader>()),
             (16, 8)
@@ -523,7 +566,13 @@ mod tests {
     const ENFORCE: Config = Config {
         mode: mode::ENFORCE,
         unknown_action: action::ALLOW,
+        default_action: action::ALLOW,
+        policy_gen: 0,
     };
+    fn marker(id: u64) -> (u32, PolicyKey, u32) {
+        let (len, k) = PolicyKey::marker(id);
+        (len, k, action::DENY)
+    }
 
     #[test]
     fn unknown_identity_uses_default() {
@@ -545,16 +594,37 @@ mod tests {
     }
 
     #[test]
-    fn known_identity_without_rule_is_denied_only_in_enforce() {
-        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), true, |_, _| None);
+    fn covered_identity_without_matching_rule_is_denied_only_in_enforce() {
+        let covered = [marker(42)];
+        let l = lpm(&covered);
+        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), true, &l);
         assert_eq!(d.verdict, verdict::DENY);
         assert_eq!(d.flags, flags::NO_RULE | flags::WOULD_DENY);
         for m in [mode::LEARN, mode::AUDIT] {
             let cfg = Config { mode: m, ..ENFORCE };
-            let d = decide(&cfg, Some(42), &flow(443, ONE), true, |_, _| None);
+            let d = decide(&cfg, Some(42), &flow(443, ONE), true, &l);
             assert_eq!(d.verdict, verdict::ALLOW);
             assert_ne!(d.flags & flags::WOULD_DENY, 0);
         }
+    }
+
+    #[test]
+    fn uncovered_identity_gets_the_default_action() {
+        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), true, |_, _| None);
+        assert_eq!((d.verdict, d.flags), (verdict::ALLOW, flags::UNCOVERED));
+        let strict = Config {
+            default_action: action::DENY,
+            ..ENFORCE
+        };
+        let d = decide(&strict, Some(42), &flow(443, ONE), true, |_, _| None);
+        assert_eq!(
+            (d.verdict, d.flags),
+            (verdict::DENY, flags::UNCOVERED | flags::WOULD_DENY)
+        );
+        // The marker never matches as a rule: only through the no-match path.
+        let covered = [marker(42)];
+        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), true, lpm(&covered));
+        assert!(d.flags & flags::NO_RULE != 0 && d.flags & flags::UNCOVERED == 0);
     }
 
     #[test]
@@ -577,6 +647,8 @@ mod tests {
                 action::AUDIT,
             ),
             rule(7, proto::TCP, 443, NINE, 32, action::ALLOW),
+            marker(42),
+            marker(7),
         ];
         let l = lpm(&rules);
         // exact port + /24 match
@@ -614,7 +686,8 @@ mod tests {
 
     #[test]
     fn observe_only_hooks_never_deny() {
-        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), false, |_, _| None);
+        let covered = [marker(42)];
+        let d = decide(&ENFORCE, Some(42), &flow(443, ONE), false, lpm(&covered));
         assert_eq!(d.verdict, verdict::ALLOW);
         assert_eq!(
             d.flags,

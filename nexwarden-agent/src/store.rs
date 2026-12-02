@@ -16,12 +16,18 @@
 //! Writes are buffered and committed in batches; flows are aggregated in memory
 //! between commits, so a burst of identical connections is one row update.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::Context as _;
 use redb::{
     Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _,
     TableDefinition,
+};
+
+use nexwarden_policy::{
+    ProcessIdentity,
+    net::{Cidr, Direction},
+    observed::{Observed, ObservedFlow, ObservedIdentity, ObservedName},
 };
 
 use crate::config;
@@ -30,6 +36,10 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const IDENTITIES: TableDefinition<u64, &[u8]> = TableDefinition::new("identities");
 const FLOWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("flows");
 const DECISIONS: TableDefinition<u128, &[u8]> = TableDefinition::new("decisions");
+/// DNS answers seen: address (16 bytes) -> last_seen_ms (8 bytes BE) + name.
+const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
+/// DNS answers kept (least recently seen evicted first).
+const MAX_NAMES: u64 = 100_000;
 const SCHEMA: u64 = 1;
 const DAY_MS: u64 = 86_400_000;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -64,7 +74,6 @@ impl FlowKey {
     }
 
     /// Decodes a stored key.
-    #[cfg(test)]
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let b: &[u8; 29] = b.try_into().ok()?;
         let mut addr = [0u8; 16];
@@ -127,7 +136,8 @@ pub struct Pruned {
 
 /// The local store.
 pub struct Store {
-    db: Database,
+    db: Arc<Database>,
+    names: HashMap<[u8; 16], (String, u64)>,
     flows: HashMap<FlowKey, FlowStats>,
     decisions: Vec<(u128, Vec<u8>)>,
     identities: Vec<(u64, Vec<u8>)>,
@@ -167,10 +177,12 @@ impl Store {
             txn.open_table(IDENTITIES)?;
             txn.open_table(FLOWS)?;
             txn.open_table(DECISIONS)?;
+            txn.open_table(NAMES)?;
         }
         txn.commit()?;
         Ok(Self {
-            db,
+            db: Arc::new(db),
+            names: HashMap::new(),
             flows: HashMap::new(),
             decisions: Vec::new(),
             identities: Vec::new(),
@@ -180,7 +192,7 @@ impl Store {
 
     /// Records buffered since the last commit.
     pub fn pending(&self) -> usize {
-        self.flows.len() + self.decisions.len() + self.identities.len()
+        self.flows.len() + self.decisions.len() + self.identities.len() + self.names.len()
     }
 
     /// Records a new identity (kept if already stored).
@@ -199,6 +211,18 @@ impl Store {
             .entry(key)
             .and_modify(|s| s.merge(&one))
             .or_insert(one);
+    }
+
+    /// Records that `name` resolved to `addr`.
+    pub fn add_name(&mut self, addr: [u8; 16], name: &str, at_ms: u64) {
+        self.names.insert(addr, (name.to_owned(), at_ms));
+    }
+
+    /// A read-only handle for other threads (the API).
+    pub fn reader(&self) -> StoreReader {
+        StoreReader {
+            db: Arc::clone(&self.db),
+        }
     }
 
     /// Appends a decision record.
@@ -235,6 +259,12 @@ impl Store {
             let mut t = txn.open_table(DECISIONS)?;
             for (k, json) in self.decisions.drain(..) {
                 t.insert(k, json.as_slice())?;
+            }
+            let mut t = txn.open_table(NAMES)?;
+            for (addr, (name, at)) in self.names.drain() {
+                let mut v = at.to_be_bytes().to_vec();
+                v.extend_from_slice(name.as_bytes());
+                t.insert(addr.as_slice(), v.as_slice())?;
             }
         }
         txn.commit()?;
@@ -290,6 +320,23 @@ impl Store {
                 }
             }
             pruned.decisions = before - t.len()?;
+
+            // DNS answers age out with flows, and are capped.
+            let mut t = txn.open_table(NAMES)?;
+            let cutoff = now_ms.saturating_sub(u64::from(flows.max_age_days) * DAY_MS);
+            t.retain(|_, v| name_last(v) >= cutoff)?;
+            let len = t.len()?;
+            if len > MAX_NAMES {
+                let mut by_age: Vec<(u64, Vec<u8>)> = t
+                    .iter()?
+                    .filter_map(|e| e.ok())
+                    .map(|(k, v)| (name_last(v.value()), k.value().to_vec()))
+                    .collect();
+                by_age.sort_unstable_by_key(|(last, _)| *last);
+                for (_, k) in by_age.iter().take((len - MAX_NAMES) as usize) {
+                    t.remove(k.as_slice())?;
+                }
+            }
         }
         txn.commit()?;
         Ok(pruned)
@@ -312,6 +359,83 @@ impl Store {
         let t = txn.open_table(FLOWS)?;
         Ok(t.get(key.bytes().as_slice())?
             .and_then(|v| FlowStats::from_bytes(v.value())))
+    }
+}
+
+fn name_last(v: &[u8]) -> u64 {
+    v.get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_be_bytes)
+}
+
+/// Read-only access from other threads (redb allows concurrent readers).
+#[derive(Clone)]
+pub struct StoreReader {
+    db: Arc<Database>,
+}
+
+impl StoreReader {
+    /// Identities, flows last seen at or after `since_ms`, and DNS answers.
+    pub fn export(&self, since_ms: u64, now_ms: u64) -> anyhow::Result<Observed> {
+        let txn = self.db.begin_read()?;
+        let mut out = Observed {
+            now_ms,
+            ..Observed::default()
+        };
+        for e in txn.open_table(IDENTITIES)?.iter()? {
+            let (k, v) = e?;
+            let Ok(row) = serde_json::from_slice::<serde_json::Value>(v.value()) else {
+                continue;
+            };
+            let Ok(identity) = serde_json::from_value::<ProcessIdentity>(row["identity"].clone())
+            else {
+                continue;
+            };
+            out.identities.push(ObservedIdentity {
+                id: k.value(),
+                identity,
+                partial: row["identity"]["partial"].as_bool().unwrap_or(false),
+                first_seen_ms: row["first_seen_ms"].as_u64().unwrap_or(0),
+            });
+        }
+        for e in txn.open_table(FLOWS)?.iter()? {
+            let (k, v) = e?;
+            let (Some(key), Some(st)) = (
+                FlowKey::from_bytes(k.value()),
+                FlowStats::from_bytes(v.value()),
+            ) else {
+                continue;
+            };
+            let Some(direction) = Direction::from_kernel(key.direction) else {
+                continue;
+            };
+            if st.last_ms < since_ms {
+                continue;
+            }
+            out.flows.push(ObservedFlow {
+                identity: key.identity,
+                direction,
+                protocol: key.protocol,
+                peer: Cidr::new(key.addr, key.prefix_len),
+                port: key.port,
+                count: st.count,
+                first_ms: st.first_ms,
+                last_ms: st.last_ms,
+            });
+        }
+        for e in txn.open_table(NAMES)?.iter()? {
+            let (k, v) = e?;
+            let (Ok(addr), Some(name)) = (<[u8; 16]>::try_from(k.value()), v.value().get(8..))
+            else {
+                continue;
+            };
+            out.names.push(ObservedName {
+                addr,
+                name: String::from_utf8_lossy(name).into_owned(),
+                last_ms: name_last(v.value()),
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -393,6 +517,59 @@ mod tests {
         assert_eq!(s.counts().unwrap(), (0, 9, 5));
         assert!(s.flow(&key(1, 0)).unwrap().is_some());
         assert!(s.flow(&key(1, 9)).unwrap().is_none());
+    }
+
+    #[test]
+    fn export_round_trips_identities_flows_and_names() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        let ident = ProcessIdentity {
+            exe: "/opt/gw".into(),
+            sha256: None,
+            unit: None,
+            container_image: None,
+            user: Some("scada".into()),
+        };
+        let row = serde_json::json!({ "identity": { "exe": "/opt/gw", "sha256": null, "unit": null, "container_image": null, "user": "scada", "id": 9, "partial": true, "inferred": false }, "first_seen_ms": 5 });
+        s.add_identity(9, row.to_string().into_bytes());
+        s.add_flow(
+            FlowKey {
+                identity: 9,
+                direction: 1,
+                protocol: 6,
+                prefix_len: 128,
+                addr: [7; 16],
+                port: 502,
+            },
+            1000,
+        );
+        s.add_flow(
+            FlowKey {
+                identity: 9,
+                direction: 1,
+                protocol: 6,
+                prefix_len: 128,
+                addr: [8; 16],
+                port: 502,
+            },
+            10,
+        );
+        s.add_name([7; 16], "plc.local", 1000);
+        s.flush().unwrap();
+        let o = s.reader().export(500, 2000).unwrap();
+        assert_eq!(o.identities.len(), 1);
+        assert_eq!(o.identities[0].identity, ident);
+        assert!(o.identities[0].partial);
+        assert_eq!(o.flows.len(), 1, "flows older than since_ms are left out");
+        assert_eq!((o.flows[0].port, o.flows[0].peer.bits()), (502, 128));
+        assert_eq!(
+            o.names,
+            vec![ObservedName {
+                addr: [7; 16],
+                name: "plc.local".into(),
+                last_ms: 1000
+            }]
+        );
     }
 
     #[test]

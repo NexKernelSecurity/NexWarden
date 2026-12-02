@@ -15,8 +15,8 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 | `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
 | `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `pipeline.rs`, `store.rs`), and handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
-| `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI. |
-| `nexwarden-policy` | lib | Apache-2.0 | Policy model, parsing, validation. Pure Rust, **no eBPF/aya dependency**. |
+| `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI: `policy validate/schema/generate/diff`, `status` (talks to nexwardend over `api.socket`). |
+| `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes, JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
 | `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
 
 Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -73,6 +73,9 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 - Shared kernel/user types live in `nexwarden-common`, are `#[repr(C)]`, have explicit padding, and implement `aya::Pod` behind `user`. Every new type gets a size/offset assert there.
 - No compiled-in kernel struct offsets in eBPF code (aya has no CO-RE field relocations). Use helpers, the `bpf_sock*` context ABI, or tracepoint fields. Every tracepoint field read must be listed in `nexwarden-agent/src/tracefs.rs` `EXPECTED`, so the layout is verified before attaching.
 - Decision logic lives in `nexwarden_common::decide` (host-testable), not inline in programs.
+- Policy semantics live in `nexwarden_policy::eval`. The compiler must agree with them: keep the proptest `compiled_map_agrees_with_policy` green, and add a targeted test for any case it took long to find.
+- Policy changes reach the kernel only through the inactive bank plus a `policy_gen` flip (`policy::Engine::install`). Never write the active bank.
+- Generator output is covered by golden files (`nexwarden-policy/testdata`; `UPDATE_GOLDEN=1` to accept changes after reviewing them).
 - Event tgids are host-PID-namespace PIDs. Never resolve them through `/proc` unless the agent runs in the initial PID namespace.
 - Fail open: a zeroed `MODE` must mean learn / allow.
 - The ring buffer reader never blocks: hand off with `try_send`, and count drops.
