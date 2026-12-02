@@ -1,0 +1,28 @@
+[package]
+name = "nexwarden-agent"
+description = "NexWarden daemon (nexwardend)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+nexwarden-common = { workspace = true, features = ["user"] }
+anyhow = { workspace = true }
+aya = { workspace = true }
+aya-log = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[build-dependencies]
+aya-build = { workspace = true }
+
+[[bin]]
+name = "nexwardend"
+path = "src/main.rs"
+
+[lints]
+workspace = true

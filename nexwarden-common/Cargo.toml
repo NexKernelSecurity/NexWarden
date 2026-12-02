@@ -1,0 +1,19 @@
+[package]
+name = "nexwarden-common"
+description = "Types shared between NexWarden eBPF programs and userspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "nexwarden-agent",
+    "nexwarden-cli",
+    "nexwarden-common",
+    "nexwarden-ebpf",
+    "nexwarden-policy",
+    "xtask",
+]
+# nexwarden-ebpf only builds for bpfel-unknown-none; the agent's build.rs compiles it.
+default-members = [
+    "nexwarden-agent",
+    "nexwarden-cli",
+    "nexwarden-common",
+    "nexwarden-policy",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/nexkernel/nexwarden"
+authors = ["NEXKERNEL"]
+
+[workspace.dependencies]
+nexwarden-common = { path = "nexwarden-common", version = "0.1.0", default-features = false }
+
+aya = { version = "0.16.0", default-features = false }
+aya-build = { version = "0.2.1", default-features = false }
+aya-ebpf = { version = "0.3.0", default-features = false }
+aya-log = { version = "0.4.0", default-features = false }
+aya-log-ebpf = { version = "0.3.0", default-features = false }
+
+anyhow = { version = "1.0.100", default-features = false, features = ["std"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+tokio = { version = "1.54", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "tracing-log"] }
+which = { version = "8.0", default-features = false, features = ["real-sys"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# No unwrap/expect/panic outside tests (clippy.toml allows them in #[test] code).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release.package.nexwarden-ebpf]
+debug = 2
+codegen-units = 1

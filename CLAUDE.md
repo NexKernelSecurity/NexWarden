@@ -1,0 +1,88 @@
+# NexWarden
+
+## Mission
+
+NexWarden is an open-source project by NEXKERNEL (a cybersecurity and AI company in Jordan focused on OT/ICS security). It is a process-aware network defense agent for Linux. eBPF programs in the kernel attribute every network connection to the process that made it: executable path, SHA-256 of the binary, parent process, user, cgroup/container and systemd unit. A userspace daemon learns normal behaviour, generates allow-policies and enforces them in the kernel, in audit, dry-run or enforce mode.
+
+Target users: Linux servers, edge gateways and OT/ICS jump hosts/HMIs, not only Kubernetes. Later versions add moving target defense and human-approved virtual patching.
+
+Operating context: OT hosts are fragile and long-lived. Never ship anything that can block traffic without an explicit operator choice of enforce mode, and prefer fail-open in audit/dry-run.
+
+## Crate map
+
+| Crate | Kind | License | Purpose |
+|---|---|---|---|
+| `nexwarden-ebpf` | `#![no_std]` bin, `bpfel-unknown-none` | GPL-2.0 OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
+| `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
+| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads programs, reads ring buffers, runs the pipeline. `build.rs` compiles and embeds the eBPF object via `aya-build`. |
+| `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI. |
+| `nexwarden-policy` | lib | Apache-2.0 | Policy model, parsing, validation. Pure Rust, **no eBPF/aya dependency**. |
+| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | vm-test`. |
+
+Every `.rs` file starts with an SPDX header (`// SPDX-License-Identifier: ...`) matching its crate license.
+
+## Toolchain setup (Linux only)
+
+```sh
+# stable (pinned by rust-toolchain.toml) is installed automatically by rustup
+rustup toolchain install nightly --profile minimal --component rust-src   # eBPF needs -Z build-std
+# bpf-linker: use the release binary (cargo install needs a system LLVM matching rustc nightly's)
+curl -sSfLO https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+mkdir -p ~/.local/bin && tar --zstd -xf bpf-linker-x86_64-unknown-linux-musl.tar.zst -C ~/.local/bin
+# or: cargo binstall bpf-linker
+```
+
+On Windows, develop inside WSL2 (kernel 6.6 has BTF and works for loading programs).
+
+## Build and test
+
+```sh
+cargo build                              # userspace; builds + embeds the eBPF object
+cargo xtask build-ebpf                   # eBPF object only (fast kernel-side check)
+cargo xtask run                          # build, then sudo -E nexwardend
+RUST_LOG=debug cargo xtask run           # more logging
+cargo test                               # unit tests (== cargo xtask test)
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all
+cargo deny check
+AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable
+```
+
+`nexwarden-ebpf` is not a default member; never build it for the host target directly.
+
+## Coding rules
+
+- No `unwrap`/`expect`/`panic!` in agent code paths (clippy denies them workspace-wide; tests are exempt via `clippy.toml`). Propagate errors.
+- Library crates use `thiserror` for error types. `anyhow` only in binaries (`nexwarden-agent`, `nexwarden-cli`, `xtask`).
+- Log with `tracing`, never `println!`/`log` directly in userspace. aya-log records are bridged into `tracing`.
+- Every eBPF map access is bounds-checked (`get` returns `Option`, index with checked bounds, never trust sizes from the kernel or user).
+- Keep eBPF programs small and verifier-friendly: no `core::str::from_utf8`, no unbounded loops, stack under 512 bytes; use per-CPU array scratch maps for large buffers.
+- Every public item is documented (`missing_docs` is on). Every `unsafe` block has a `// SAFETY:` comment.
+- `nexwarden-policy` stays free of eBPF/aya dependencies.
+- Shared kernel/user types live in `nexwarden-common`, are `#[repr(C)]`, have explicit padding, and implement `aya::Pod` behind `user`.
+
+## Kernel support
+
+Minimum: **Linux 5.15 LTS with BTF** (`CONFIG_DEBUG_INFO_BTF=y`, `/sys/kernel/btf/vmlinux` present). The baseline gives tracepoints, kprobes/fentry, BPF ring buffer (5.8), cgroup `connect4/6`/`sendmsg` and `cgroup_skb` hooks, BPF LSM (5.7, needs `lsm=...,bpf` at boot) and `bpf_d_path` (5.10).
+
+Features that need newer kernels must detect support at runtime and degrade cleanly:
+
+| Feature | Kernel |
+|---|---|
+| `bpf_loop` helper | 5.17 |
+| `bpf_ima_file_hash` (in-kernel binary hash) | 5.18 |
+| User ring buffer, ring buffer dynptrs | 6.1 |
+| `tcx` link-based TC attach | 6.6 |
+| `netkit` devices | 6.7 |
+| BPF token (delegated, unprivileged loading) | 6.9 |
+
+Document any new kernel requirement in this table.
+
+## Definition of done
+
+- [ ] `cargo build` succeeds (including the embedded eBPF object)
+- [ ] `cargo clippy --all-targets -- -D warnings` clean; `cargo fmt --all --check` clean
+- [ ] `cargo test` passes; new logic has tests (programs that load are checked on a real kernel)
+- [ ] `cargo deny check` passes
+- [ ] Docs updated (rustdoc, CLAUDE.md, docs/ARCHITECTURE.md as relevant)
+- [ ] CHANGELOG.md entry under `[Unreleased]`
