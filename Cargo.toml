@@ -22,7 +22,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/nexkernel/nexwarden"
+repository = "https://github.com/NexKernelSecurity/NexWarden"
 authors = ["NEXKERNEL"]
 
 [workspace.dependencies]
