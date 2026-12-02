@@ -11,7 +11,6 @@ license = "GPL-2.0-only OR MIT"
 [dependencies]
 nexwarden-common = { workspace = true }
 aya-ebpf = { workspace = true }
-aya-log-ebpf = { workspace = true }
 
 [build-dependencies]
 which = { workspace = true }

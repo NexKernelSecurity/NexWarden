@@ -3,7 +3,13 @@
 
 //! Developer task runner: `cargo xtask <command>`.
 
-use std::process::Command;
+#[cfg(target_os = "linux")]
+mod integration;
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
@@ -34,8 +40,23 @@ enum Task {
     },
     /// Run the unit tests (userspace crates).
     Test,
-    /// Run integration tests inside a VM against multiple kernels (not implemented yet).
+    /// Kernel integration test on this host (root; use a VM or privileged container).
+    IntegrationTest {
+        /// Skip building nexwardend.
+        #[arg(long)]
+        no_build: bool,
+        /// nexwardend binary (default: <target>/debug/nexwardend).
+        #[arg(long)]
+        agent: Option<PathBuf>,
+    },
+    /// Run integration-test inside VMs across a kernel matrix (not implemented yet).
     VmTest,
+}
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"))
 }
 
 fn cargo(args: &[&str]) -> anyhow::Result<()> {
@@ -88,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 &["build", "-p", "nexwarden-agent"]
             })?;
             let profile = if release { "release" } else { "debug" };
-            let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+            let target = target_dir().display().to_string();
             let status = Command::new("sudo")
                 .arg("-E")
                 .arg(format!("{target}/{profile}/nexwardend"))
@@ -101,8 +122,19 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Task::Test => cargo(&["test"]),
-        Task::VmTest => {
-            bail!("vm-test is not implemented yet (planned: kernel matrix 5.15 / 6.1 / 6.6+)")
+        Task::IntegrationTest { no_build, agent } => {
+            if !no_build {
+                cargo(&["build", "-p", "nexwarden-agent"])?;
+            }
+            let agent = agent.unwrap_or_else(|| target_dir().join("debug/nexwardend"));
+            #[cfg(target_os = "linux")]
+            return integration::run(&agent);
+            #[cfg(not(target_os = "linux"))]
+            bail!("integration-test needs Linux (agent: {})", agent.display())
         }
+        Task::VmTest => bail!(
+            "vm-test is not implemented yet: it will run `integration-test` in VMs \
+             (kernel matrix 5.15 / 6.1 / 6.6+); run integration-test in a VM or privileged container"
+        ),
     }
 }

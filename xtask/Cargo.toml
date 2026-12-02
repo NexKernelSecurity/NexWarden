@@ -10,6 +10,12 @@ publish = false
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+nexwarden-common = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { workspace = true }
+nexwarden-common = { workspace = true, features = ["user"] }
 
 [lints]
 workspace = true

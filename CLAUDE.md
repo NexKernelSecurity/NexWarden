@@ -17,7 +17,9 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 | `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads programs, reads ring buffers, runs the pipeline. `build.rs` compiles and embeds the eBPF object via `aya-build`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model, parsing, validation. Pure Rust, **no eBPF/aya dependency**. |
-| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | vm-test`. |
+| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
+
+Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Every `.rs` file starts with an SPDX header (`// SPDX-License-Identifier: ...`) matching its crate license.
 
@@ -44,6 +46,8 @@ cargo xtask build-ebpf                   # eBPF object only (fast kernel-side ch
 cargo xtask run                          # build, then sudo -E nexwardend
 RUST_LOG=debug cargo xtask run           # more logging
 cargo test                               # unit tests (== cargo xtask test)
+cargo xtask integration-test             # root + real kernel (VM/privileged container): attribution + enforce
+NW_IT_VERBOSE=1 cargo xtask integration-test   # also print every event the test skips
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check
@@ -61,11 +65,17 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 - Keep eBPF programs small and verifier-friendly: no `core::str::from_utf8`, no unbounded loops, stack under 512 bytes; use per-CPU array scratch maps for large buffers.
 - Every public item is documented (`missing_docs` is on). Every `unsafe` block has a `// SAFETY:` comment.
 - `nexwarden-policy` stays free of eBPF/aya dependencies.
-- Shared kernel/user types live in `nexwarden-common`, are `#[repr(C)]`, have explicit padding, and implement `aya::Pod` behind `user`.
+- Shared kernel/user types live in `nexwarden-common`, are `#[repr(C)]`, have explicit padding, and implement `aya::Pod` behind `user`. Every new type gets a size/offset assert there.
+- No compiled-in kernel struct offsets in eBPF code (aya has no CO-RE field relocations). Use helpers, the `bpf_sock*` context ABI, or tracepoint fields. Every tracepoint field read must be listed in `nexwarden-agent/src/tracefs.rs` `EXPECTED`, so the layout is verified before attaching.
+- Decision logic lives in `nexwarden_common::decide` (host-testable), not inline in programs.
+- Event tgids are host-PID-namespace PIDs. Never resolve them through `/proc` unless the agent runs in the initial PID namespace.
+- Fail open: a zeroed `MODE` must mean learn / allow.
 
 ## Kernel support
 
 Minimum: **Linux 5.15 LTS with BTF** (`CONFIG_DEBUG_INFO_BTF=y`, `/sys/kernel/btf/vmlinux` present). The baseline gives tracepoints, kprobes/fentry, BPF ring buffer (5.8), cgroup `connect4/6`/`sendmsg` and `cgroup_skb` hooks, BPF LSM (5.7, needs `lsm=...,bpf` at boot) and `bpf_d_path` (5.10).
+
+The current programs use only features available on 5.15: cgroup sock_addr and sock_create links, tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. They're verified on 6.6; a real 5.15 run is still pending.
 
 Features that need newer kernels must detect support at runtime and degrade cleanly:
 
