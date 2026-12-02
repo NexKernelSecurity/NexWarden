@@ -6,6 +6,22 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- `nexwardend` daemon pipeline:
+  - **Reader:** a ring buffer reader task feeds a bounded channel; when it's full, events are dropped and counted, never waited on.
+  - **Enrich:** exe, SHA-256 (cached per device/inode/mtime/size), args with truncation and redaction, users and groups, systemd unit, container (docker/containerd/CRI-O/podman) and Kubernetes pod, and a 5-level parent chain. Short-lived processes fall back to exec-time data, marked partial.
+  - **Classify:** stable `identity_id` from (exe, sha256, unit, container image), written to the kernel `IDENTITY` map with PID-reuse protection.
+  - **Evaluate and Sink:** flow aggregation and a decision log in a redb store with retention, plus optional JSON event lines on stdout.
+- Configuration file `/etc/nexwarden/config.toml` with validation, SIGHUP hot reload, and a documented default (docs/CONFIG.md, checked by a test).
+- Operations:
+  - graceful shutdown;
+  - `on_exit = detach | keep` fail-open setting (keep pins every link);
+  - systemd `Type=notify`, watchdog and reload;
+  - structured JSON logs;
+  - start-up scan of running processes;
+  - periodic metrics.
+- Least privilege: capability check per kernel version, then the attach-only capabilities are dropped. See docs/PRIVILEGES.md and `packaging/nexwardend.service`.
+- Tests: fake-`/proc` unit tests for every enrichment step, plus `cargo xtask soak` (1M measured events, flat RSS). `vm-test` now also exercises the systemd unit.
+
 - `cargo xtask vm-test`: boots a cloud image under QEMU (default Ubuntu 22.04, kernel 5.15; KVM when available) and runs `integration-test` inside it using static musl builds. The image is downloaded once and SHA256-verified, and the guest console is kept in `<target>/vm/console.log`. Passes on 5.15.0-203-generic.
 - CI job `vm-test`: runs `cargo xtask vm-test` on GitHub's KVM-enabled runners after `check`.
 

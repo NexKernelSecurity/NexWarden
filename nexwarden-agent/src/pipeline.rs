@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 NEXKERNEL
+
+//! The event pipeline: Enrich -> Classify -> Evaluate -> Sink.
+//!
+//! Runs on its own OS thread (enrichment does blocking file I/O and hashing),
+//! fed by a bounded channel from the ring buffer reader. The reader never waits on
+//! it: when the channel is full the reader drops and counts (see `main.rs`).
+
+use std::{
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
+    time::{Duration, Instant},
+};
+
+use nexwarden_common::{ConnectEvent, direction, family, flags, verdict};
+use serde_json::{Value, json};
+
+use crate::{
+    cache::BoundedMap,
+    config::Config,
+    enrich::{Enricher, ProcessRecord, Snapshot},
+    events::{self, Clock, Event},
+    identity::{Classified, Classifier, KernelMaps},
+    metrics::Metrics,
+    store::{FlowKey, Store},
+};
+
+/// Commit when this many records are buffered (or after `FLUSH_EVERY`).
+const FLUSH_PENDING: usize = 4096;
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
+/// Also prune after this many commits (bursts can outrun the timer).
+const PRUNE_COMMITS: u64 = 64;
+
+/// A classified process, cached by tgid until it exits.
+struct Entry {
+    record: ProcessRecord,
+    class: Classified,
+}
+
+/// Evaluate stage: the flow a connection counts towards, if any.
+pub fn flow_key(cfg: &Config, ev: &ConnectEvent, identity: u64) -> Option<FlowKey> {
+    if ev.direction == direction::NONE {
+        return None; // socket creation: no peer
+    }
+    let v4 = ev.remote_addr[..12] == nexwarden_common::ipv4_mapped([0; 4])[..12];
+    let prefix_len = if v4 {
+        96 + cfg.flows.ipv4_prefix
+    } else {
+        cfg.flows.ipv6_prefix
+    };
+    let port = if ev.direction == direction::INBOUND {
+        ev.local_port
+    } else {
+        ev.remote_port
+    };
+    Some(FlowKey {
+        identity,
+        direction: ev.direction,
+        protocol: ev.protocol,
+        prefix_len,
+        addr: mask(ev.remote_addr, prefix_len),
+        port,
+    })
+}
+
+fn mask(mut a: [u8; 16], bits: u8) -> [u8; 16] {
+    for (i, b) in a.iter_mut().enumerate() {
+        let keep = (i32::from(bits) - i as i32 * 8).clamp(0, 8);
+        *b &= (0xffu16 << (8 - keep)) as u8;
+    }
+    a
+}
+
+/// Evaluate stage: whether a connection goes into the decision log.
+pub fn log_decision(cfg: &Config, ev: &ConnectEvent) -> bool {
+    ev.verdict == verdict::DENY
+        || ev.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0
+        || (cfg.decisions.log_allowed && ev.direction != direction::NONE)
+}
+
+/// The pipeline and its state.
+pub struct Pipeline<M: KernelMaps> {
+    cfg: Arc<Config>,
+    enricher: Enricher,
+    classifier: Classifier,
+    store: Store,
+    maps: M,
+    clock: Clock,
+    metrics: Arc<Metrics>,
+    procs: BoundedMap<u32, Arc<Entry>>,
+    known_ids: BoundedMap<u64, ()>,
+    out: Option<Box<dyn Write + Send>>,
+    last_flush: Instant,
+    last_prune: Instant,
+    commits: u64,
+}
+
+impl<M: KernelMaps> Pipeline<M> {
+    /// Builds the pipeline; `out` receives JSON event lines when `sink.stdout_events`.
+    pub fn new(
+        cfg: Arc<Config>,
+        enricher: Enricher,
+        store: Store,
+        maps: M,
+        metrics: Arc<Metrics>,
+        out: Option<Box<dyn Write + Send>>,
+    ) -> Self {
+        let entries = cfg.enrich.process_cache_entries;
+        Self {
+            classifier: Classifier::new(entries),
+            procs: BoundedMap::new(entries),
+            known_ids: BoundedMap::new(entries),
+            cfg,
+            enricher,
+            store,
+            maps,
+            clock: Clock::new(),
+            metrics,
+            out,
+            last_flush: Instant::now(),
+            last_prune: Instant::now(),
+            commits: 0,
+        }
+    }
+
+    /// Applies a reloaded configuration.
+    pub fn set_config(&mut self, cfg: Arc<Config>) {
+        self.enricher.set_config(&cfg.enrich);
+        self.cfg = cfg;
+    }
+
+    /// Enrich + Classify for one process, cached until it exits.
+    fn process(&mut self, tgid: u32, kernel: &Snapshot, after_exec: bool) -> Arc<Entry> {
+        if !after_exec && let Some(e) = self.procs.get(&tgid) {
+            return Arc::clone(e);
+        }
+        let record = self.enricher.enrich(tgid, kernel);
+        if record.partial {
+            Metrics::inc(&self.metrics.enrich_partial);
+        }
+        let class = self.classifier.classify(&record);
+        self.classifier
+            .publish(&record, &class, after_exec, &self.enricher, &mut self.maps);
+        if self.known_ids.get(&class.id).is_none() {
+            self.known_ids.insert(class.id, ());
+            let row = json!({ "identity": &class, "first_seen_ms": self.clock.unix_ms(events::monotonic_ns()) });
+            self.store
+                .add_identity(class.id, row.to_string().into_bytes());
+            Metrics::inc(&self.metrics.identities_new);
+        }
+        let e = Arc::new(Entry { record, class });
+        self.procs.insert(tgid, Arc::clone(&e));
+        e
+    }
+
+    /// Runs one event through all stages.
+    pub fn handle(&mut self, ev: &Event) {
+        Metrics::inc(&self.metrics.events_processed);
+        let line = match ev {
+            Event::Exec(e) => {
+                let i = &e.info;
+                let snap = Snapshot {
+                    ppid: i.ppid,
+                    uid: i.uid,
+                    gid: i.gid,
+                    comm: events::cstr(&i.comm),
+                    filename: Some(events::cstr(&i.filename)),
+                };
+                let entry = self.process(e.hdr.tgid, &snap, true);
+                self.wants_output()
+                    .then(|| self.exec_json(e.hdr.ts_ns, &entry))
+            }
+            Event::Exit(e) => {
+                self.procs.remove(&e.hdr.tgid);
+                self.wants_output().then(|| json!({ "event": "exit", "time": self.clock.format(e.hdr.ts_ns), "tgid": e.hdr.tgid, "comm": events::comm(&e.comm) }))
+            }
+            Event::Connect(c) => {
+                let tgid = c.hdr.tgid;
+                let entry = (tgid != 0).then(|| {
+                    let snap = self.maps.process(tgid).unwrap_or_else(|| Snapshot {
+                        comm: events::comm(&c.comm),
+                        uid: c.uid,
+                        ..Snapshot::default()
+                    });
+                    self.process(tgid, &snap, false)
+                });
+                self.evaluate(c, entry.as_deref());
+                self.wants_output()
+                    .then(|| self.connect_json(c, entry.as_deref()))
+            }
+        };
+        if let Some(line) = line {
+            self.emit(&line);
+        }
+    }
+
+    /// Evaluate stage, then the store part of the Sink stage.
+    fn evaluate(&mut self, c: &ConnectEvent, entry: Option<&Entry>) {
+        let identity = entry
+            .map(|e| e.class.id)
+            .filter(|&id| id != 0)
+            .or((c.identity_id != 0).then_some(c.identity_id));
+        let at_ms = self.clock.unix_ms(c.hdr.ts_ns);
+        match identity.and_then(|id| flow_key(&self.cfg, c, id)) {
+            Some(k) => {
+                self.store.add_flow(k, at_ms);
+                Metrics::inc(&self.metrics.flows_recorded);
+            }
+            None if c.direction != direction::NONE => {
+                Metrics::inc(&self.metrics.flows_unattributed)
+            }
+            None => {}
+        }
+        if log_decision(&self.cfg, c) {
+            let rec = json!({
+                "time": self.clock.format(c.hdr.ts_ns),
+                "tgid": c.hdr.tgid,
+                "exe": entry.and_then(|e| e.record.exe.as_deref()),
+                "identity_id": identity,
+                "kernel_identity_id": c.identity_id,
+                "hook": events::hook_name(c.hook),
+                "direction": dir_name(c.direction),
+                "protocol": events::protocol_name(c.protocol),
+                "local": events::endpoint(c.local_addr, c.local_port),
+                "remote": events::endpoint(c.remote_addr, c.remote_port),
+                "verdict": if c.verdict == verdict::DENY { "deny" } else { "allow" },
+                "mode": events::mode_name(u32::from(c.mode)),
+                "flags": events::flag_names(c.flags),
+            });
+            // Keyed by wall-clock time: retention compares keys with a Unix cutoff.
+            self.store.add_decision(
+                self.clock.unix_ns(c.hdr.ts_ns),
+                rec.to_string().into_bytes(),
+            );
+            Metrics::inc(&self.metrics.decisions_logged);
+        }
+    }
+
+    fn wants_output(&self) -> bool {
+        self.out.is_some() && self.cfg.sink.stdout_events
+    }
+
+    fn emit(&mut self, v: &Value) {
+        let Some(out) = self.out.as_mut() else { return };
+        if writeln!(out, "{v}").is_err() {
+            Metrics::inc(&self.metrics.output_errors);
+            tracing::warn!("stdout closed; event output disabled");
+            self.out = None;
+        }
+    }
+
+    fn exec_json(&self, ts: u64, e: &Entry) -> Value {
+        let r = &e.record;
+        json!({
+            "event": "exec", "time": self.clock.format(ts), "tgid": r.tgid, "ppid": r.ppid, "comm": r.comm,
+            "exe": r.exe, "sha256": r.sha256, "args": r.args, "uid": r.uid, "user": r.user, "gid": r.gid,
+            "group": r.group, "unit": r.unit, "container": r.container, "ancestors": r.ancestors,
+            "partial": r.partial, "identity_id": e.class.id, "identity": e.class,
+        })
+    }
+
+    fn connect_json(&self, c: &ConnectEvent, e: Option<&Entry>) -> Value {
+        let r = e.map(|e| &e.record);
+        let has_peer = c.direction != direction::NONE;
+        let mut v = json!({
+            "event": "connect", "time": self.clock.format(c.hdr.ts_ns), "hook": events::hook_name(c.hook),
+            "tgid": c.hdr.tgid, "ppid": r.map(|r| r.ppid).filter(|&p| p != 0), "comm": events::comm(&c.comm),
+            "exe": r.and_then(|r| r.exe.as_deref()), "sha256": r.and_then(|r| r.sha256.as_deref()),
+            "uid": c.uid, "user": r.and_then(|r| r.user.as_deref()), "unit": r.and_then(|r| r.unit.as_deref()),
+            "container": r.and_then(|r| r.container.as_ref()), "partial": r.is_none_or(|r| r.partial),
+            "identity_id": c.identity_id, "identity": e.map(|e| &e.class),
+            "direction": dir_name(c.direction), "family": events::family_name(c.family),
+            "protocol": if c.family == family::PACKET { "-".into() } else { events::protocol_name(c.protocol) },
+            "verdict": if c.verdict == verdict::DENY { "deny" } else { "allow" },
+            "mode": events::mode_name(u32::from(c.mode)), "flags": events::flag_names(c.flags),
+        });
+        if has_peer {
+            v["local"] = events::endpoint(c.local_addr, c.local_port).into();
+            v["remote"] = events::endpoint(c.remote_addr, c.remote_port).into();
+        }
+        if c.family == family::PACKET {
+            v["ethertype"] = format!("0x{:04x}", c.remote_port).into();
+        }
+        v
+    }
+
+    /// Classifies processes that were already running (no Exec event for them).
+    pub fn startup_scan(&mut self) -> usize {
+        let pids = self.enricher.pids();
+        for &pid in &pids {
+            let snap = self.maps.process(pid).unwrap_or_default();
+            self.process(pid, &snap, false);
+        }
+        self.maintain(true);
+        pids.len()
+    }
+
+    /// Commits and prunes when due (`force`: commit now).
+    pub fn maintain(&mut self, force: bool) {
+        self.sync_gauges();
+        if force
+            || self.store.pending() >= FLUSH_PENDING
+            || self.last_flush.elapsed() >= FLUSH_EVERY
+        {
+            self.last_flush = Instant::now();
+            match self.store.flush() {
+                Ok(()) => {
+                    self.commits += 1;
+                    Metrics::inc(&self.metrics.store_commits);
+                }
+                Err(e) => {
+                    Metrics::inc(&self.metrics.store_errors);
+                    tracing::error!("store commit failed: {e:#}");
+                }
+            }
+            if self.last_prune.elapsed() >= PRUNE_EVERY
+                || self.commits.is_multiple_of(PRUNE_COMMITS)
+            {
+                self.last_prune = Instant::now();
+                let now_ms = self.clock.unix_ms(events::monotonic_ns());
+                match self
+                    .store
+                    .prune(&self.cfg.flows, &self.cfg.decisions, now_ms)
+                {
+                    Ok(p) => {
+                        self.metrics
+                            .store_pruned
+                            .fetch_add(p.flows + p.decisions, Relaxed);
+                    }
+                    Err(e) => {
+                        Metrics::inc(&self.metrics.store_errors);
+                        tracing::error!("store prune failed: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_gauges(&self) {
+        let (computed, hits) = self.enricher.hash_stats();
+        let s = self.classifier.stats;
+        let m = &self.metrics;
+        for (g, v) in [
+            (&m.hashes_computed, computed),
+            (&m.hash_cache_hits, hits),
+            (&m.identity_written, s.written),
+            (&m.identity_write_errors, s.write_errors),
+            (&m.identity_reverted, s.reverted),
+        ] {
+            Metrics::set(g, v);
+        }
+    }
+
+    /// Consumes events until the channel closes, then commits. `heartbeat` gets the
+    /// monotonic time of every loop iteration (watchdog).
+    pub fn run(
+        mut self,
+        rx: Receiver<Event>,
+        cfg_rx: tokio::sync::watch::Receiver<Arc<Config>>,
+        heartbeat: Arc<AtomicU64>,
+    ) {
+        let mut cfg_rx = cfg_rx;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(ev) => self.handle(&ev),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            heartbeat.store(events::monotonic_ns(), Relaxed);
+            if cfg_rx.has_changed().unwrap_or(false) {
+                let cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                self.set_config(cfg);
+            }
+            self.maintain(false);
+        }
+        self.maintain(true);
+    }
+}
+
+fn dir_name(d: u8) -> &'static str {
+    match d {
+        direction::OUTBOUND => "outbound",
+        direction::INBOUND => "inbound",
+        _ => "none",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nexwarden_common::{
+        EventHeader, ExecEvent, ExitEvent, PATH_LEN, ProcessInfo, hook, ipv4_mapped, kind, proto,
+    };
+
+    use super::*;
+    use crate::{enrich::testfs::FakeHost, identity::tests::FakeMaps};
+
+    fn hdr(kind: u32, tgid: u32) -> EventHeader {
+        EventHeader {
+            kind,
+            tgid,
+            ts_ns: events::monotonic_ns(),
+        }
+    }
+
+    fn comm(s: &str) -> [u8; 16] {
+        let mut c = [0u8; 16];
+        c[..s.len()].copy_from_slice(s.as_bytes());
+        c
+    }
+
+    fn exec(tgid: u32, ppid: u32, exe: &str) -> Event {
+        let mut filename = [0u8; PATH_LEN];
+        filename[..exe.len()].copy_from_slice(exe.as_bytes());
+        let name = exe.rsplit('/').next().unwrap_or(exe);
+        let info = ProcessInfo {
+            tgid,
+            ppid,
+            uid: 0,
+            gid: 0,
+            cgroup_id: 1,
+            comm: comm(&name[..name.len().min(15)]),
+            filename,
+            flags: 0,
+            _pad: [0; 6],
+        };
+        Event::Exec(Box::new(ExecEvent {
+            hdr: hdr(kind::EXEC, tgid),
+            info,
+        }))
+    }
+
+    fn connect(tgid: u32, remote: [u8; 4], port: u16, fl: u16) -> Event {
+        Event::Connect(ConnectEvent {
+            hdr: hdr(kind::CONNECT, tgid),
+            identity_id: 0,
+            cgroup_id: 1,
+            hook: hook::CONNECT4,
+            direction: direction::OUTBOUND,
+            protocol: proto::TCP,
+            family: family::INET,
+            verdict: verdict::ALLOW,
+            mode: 0,
+            flags: fl,
+            local_port: 0,
+            remote_port: port,
+            uid: 0,
+            local_addr: [0; 16],
+            remote_addr: ipv4_mapped(remote),
+            comm: comm("client"),
+        })
+    }
+
+    fn exit(tgid: u32) -> Event {
+        Event::Exit(ExitEvent {
+            hdr: hdr(kind::EXIT, tgid),
+            comm: comm("client"),
+        })
+    }
+
+    fn pipeline(
+        h: &FakeHost,
+        state: &std::path::Path,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Pipeline<FakeMaps> {
+        let mut cfg = Config::default();
+        cfg.enrich.host_root = h.root().to_owned();
+        cfg.sink.stdout_events = true;
+        tweak(&mut cfg);
+        let enricher = Enricher::new(&cfg.enrich, true);
+        // Small page cache so the soak test reaches steady state well within 1M events.
+        let store = Store::open_with_cache(state, 4 * 1024 * 1024).unwrap();
+        Pipeline::new(
+            Arc::new(cfg),
+            enricher,
+            store,
+            FakeMaps::default(),
+            Arc::new(Metrics::default()),
+            None,
+        )
+    }
+
+    #[test]
+    fn masks_prefixes() {
+        let a = ipv4_mapped([10, 1, 2, 3]);
+        assert_eq!(mask(a, 96 + 24), ipv4_mapped([10, 1, 2, 0]));
+        assert_eq!(mask(a, 96 + 20), ipv4_mapped([10, 1, 0, 0]));
+        assert_eq!(mask(a, 128), a);
+        assert_eq!(mask([0xff; 16], 0), [0; 16]);
+    }
+
+    #[test]
+    fn evaluate_builds_flow_keys_and_selects_decisions() {
+        let mut cfg = Config::default();
+        cfg.flows.ipv4_prefix = 24;
+        let Event::Connect(mut c) = connect(5, [192, 168, 1, 77], 502, 0) else {
+            unreachable!()
+        };
+        let k = flow_key(&cfg, &c, 9).unwrap();
+        assert_eq!(
+            (k.identity, k.port, k.prefix_len, k.addr),
+            (9, 502, 120, ipv4_mapped([192, 168, 1, 0]))
+        );
+        c.direction = direction::INBOUND;
+        c.local_port = 8080;
+        assert_eq!(flow_key(&cfg, &c, 9).unwrap().port, 8080);
+        c.direction = direction::NONE;
+        assert!(flow_key(&cfg, &c, 9).is_none());
+
+        assert!(!log_decision(&cfg, &c));
+        c.flags = flags::WOULD_DENY;
+        assert!(log_decision(&cfg, &c));
+        c.flags = 0;
+        c.verdict = verdict::DENY;
+        assert!(log_decision(&cfg, &c));
+    }
+
+    #[test]
+    fn exec_classifies_and_publishes_identity_then_flows_use_it() {
+        let h = FakeHost::new();
+        h.process(
+            42,
+            1,
+            "modbus-gw",
+            "/opt/gw",
+            &["modbus-gw"],
+            0,
+            "0::/system.slice/gw.service\n",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let mut p = pipeline(&h, d.path(), |_| {});
+        p.handle(&exec(42, 1, "/opt/gw"));
+        let id = p.maps.ids[&42];
+        p.handle(&connect(42, [10, 0, 0, 5], 502, flags::WOULD_DENY));
+        p.handle(&exit(42));
+        p.maintain(true);
+        let k = FlowKey {
+            identity: id,
+            direction: direction::OUTBOUND,
+            protocol: proto::TCP,
+            prefix_len: 128,
+            addr: ipv4_mapped([10, 0, 0, 5]),
+            port: 502,
+        };
+        assert_eq!(p.store.flow(&k).unwrap().map(|s| s.count), Some(1));
+        assert_eq!(p.store.counts().unwrap(), (1, 1, 1));
+        assert_eq!(p.procs.len(), 0);
+    }
+
+    #[test]
+    fn unknown_processes_are_classified_lazily_on_first_connect() {
+        let h = FakeHost::new();
+        h.process(
+            77,
+            1,
+            "sshd",
+            "/usr/sbin/sshd",
+            &["sshd"],
+            0,
+            "0::/system.slice/ssh.service\n",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let mut p = pipeline(&h, d.path(), |_| {});
+        p.handle(&connect(77, [1, 1, 1, 1], 443, 0));
+        assert!(p.maps.ids.contains_key(&77));
+        // A pre-set kernel identity (operator or fork) is left alone.
+        p.maps.ids.insert(78, 4242);
+        h.process(78, 1, "sshd", "/usr/sbin/sshd", &["sshd"], 0, "0::/\n");
+        p.handle(&connect(78, [1, 1, 1, 1], 443, 0));
+        assert_eq!(p.maps.ids[&78], 4242);
+    }
+
+    #[test]
+    fn startup_scan_classifies_running_processes() {
+        let h = FakeHost::new();
+        for pid in [1, 200, 300] {
+            h.process(
+                pid,
+                0,
+                "svc",
+                &format!("/bin/svc{pid}"),
+                &["svc"],
+                0,
+                "0::/\n",
+            );
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut p = pipeline(&h, d.path(), |_| {});
+        assert_eq!(p.startup_scan(), 3);
+        assert_eq!(p.maps.ids.len(), 3);
+        assert_eq!(p.store.counts().unwrap().0, 3);
+    }
+
+    fn rss_kib() -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        s.lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap()
+    }
+
+    /// Replays synthetic events (execs, connects to 50k distinct peers, exits of live
+    /// and already-gone processes): a 1.5M-event warm-up until the bounded caches and
+    /// the store's retention churn reach steady state (measured: RSS plateaus at
+    /// ~1.3M events and stays flat through 4M), then 1M measured events
+    /// (`NW_SOAK_EVENTS` overrides) over which RSS must not grow by more than 2 MiB.
+    #[test]
+    #[ignore = "soak test: cargo xtask soak"]
+    fn soak_one_million_events_memory_flat() {
+        let h = FakeHost::new();
+        for pid in 1000..1064 {
+            h.process(
+                pid,
+                1,
+                "worker",
+                &format!("/opt/bin/worker{}", pid % 8),
+                &["worker", "--token", "x"],
+                0,
+                "0::/system.slice/worker.service\n",
+            );
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut p = pipeline(&h, d.path(), |c| {
+            c.sink.stdout_events = false;
+            c.flows.max_entries = 20_000;
+            c.decisions.max_entries = 20_000;
+            c.enrich.process_cache_entries = 2048;
+            c.enrich.hash_cache_entries = 64;
+        });
+        let started = Instant::now();
+        let mut rss = Vec::new(); // KiB at the start and after every 100k measured events
+        const WARMUP: u32 = 1_500_000;
+        let n: u32 = std::env::var("NW_SOAK_EVENTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+        for i in 0..WARMUP + n {
+            if i == WARMUP {
+                rss.push(rss_kib());
+            }
+            let tgid = 1000 + (i / 10) % 4000; // 64 live processes, the rest already gone
+            let ev = match i % 10 {
+                0 => exec(tgid, 1, &format!("/opt/bin/worker{}", tgid % 8)),
+                9 => exit(tgid),
+                _ => {
+                    let peer = i.wrapping_mul(7919) % 50_000;
+                    let fl = if i % 3 == 0 { flags::WOULD_DENY } else { 0 };
+                    connect(
+                        tgid,
+                        [10, (peer >> 16) as u8, (peer >> 8) as u8, peer as u8],
+                        [443, 502, 53][i as usize % 3],
+                        fl,
+                    )
+                }
+            };
+            p.handle(&ev);
+            p.maintain(false);
+            if i >= WARMUP && (i + 1 - WARMUP).is_multiple_of(100_000) {
+                rss.push(rss_kib());
+            }
+        }
+        p.maintain(true);
+        // Retention runs on a cadence (every 64 commits / 60 s); apply it once more so
+        // the limits can be checked exactly.
+        let now_ms = p.clock.unix_ms(events::monotonic_ns());
+        p.store
+            .prune(&p.cfg.flows, &p.cfg.decisions, now_ms)
+            .unwrap();
+        let (ids, flows, decisions) = p.store.counts().unwrap();
+        eprintln!(
+            "soak: {WARMUP} warm-up + {n} measured events in {:?}; store ids={ids} flows={flows} decisions={decisions}",
+            started.elapsed()
+        );
+        eprintln!("soak: RSS KiB at start of measurement, then per 100k events: {rss:?}");
+        eprintln!("soak: metrics {}", p.metrics.snapshot());
+        assert!(
+            flows <= 20_000 && decisions <= 20_000,
+            "retention not applied"
+        );
+        assert!(p.procs.len() <= 2048);
+        let growth = rss.iter().max().unwrap() - rss[0];
+        assert!(
+            growth < 2 * 1024,
+            "RSS grew {growth} KiB over {n} events after warm-up: {rss:?}"
+        );
+    }
+}

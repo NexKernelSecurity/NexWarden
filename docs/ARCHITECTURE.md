@@ -1,6 +1,9 @@
 # NexWarden architecture
 
-Status: the kernel side (process tracking, socket hooks, in-kernel decision, event transport) is implemented. Userspace currently loads it, sets the mode and streams events as JSON. Learning, classification (writing `IDENTITY`), policy generation and export are still to come.
+Status:
+- **Kernel side:** implemented. That covers process tracking, socket hooks, the in-kernel decision and event transport.
+- **Daemon (`nexwardend`):** implemented. It enriches, classifies (writing `IDENTITY`), aggregates flows, keeps a decision log, and handles reload, watchdog and fail-open.
+- **Still to come:** policy generation from the learned flows, the CLI/API, and remote export.
 
 ```mermaid
 flowchart LR
@@ -23,15 +26,16 @@ flowchart LR
 
     subgraph Agent["nexwardend (nexwarden-agent)"]
         direction LR
-        ENR["enrich<br/>exe, ppid (kernel table / /proc)"]
-        LE["learn / evaluate<br/>(nexwarden-policy)"]
-        ENF["enforce<br/>writes MODE, IDENTITY, POLICY"]
-        EXP["export<br/>JSON lines today"]
-        ENR --> LE --> ENF --> EXP
+        RD["reader task<br/>drop + count when full"]
+        ENR["Enrich<br/>/proc, SHA-256, tree,<br/>users, unit, container"]
+        CLS["Classify<br/>identity_id, writes IDENTITY"]
+        EVA["Evaluate<br/>flow key, decision?"]
+        SNK["Sink<br/>redb store, stdout JSON"]
+        RD -- "bounded channel" --> ENR --> CLS --> EVA --> SNK
     end
 
-    RB --> ENR
-    ENF -- update --> DEC
+    RB --> RD
+    CLS -- "IDENTITY" --> DEC
     EXP --> API["local API"]
     API <--> CLI["nexwarden CLI"]
 ```
@@ -99,6 +103,34 @@ Notes for consumers:
 - `local` is usually `0.0.0.0:0` at connect time, because the kernel picks the ephemeral port after the hook runs.
 - glibc's `getaddrinfo` sorts addresses by connecting UDP sockets to each candidate (RFC 6724) without sending anything. That's why `curl https://host` shows `udp …:443` connects before the real `tcp …:443`.
 
+## Userspace pipeline (nexwardend)
+
+**Threads.** The tokio main task handles signals (SIGHUP reload, SIGTERM/SIGINT shutdown), the systemd watchdog and metrics. The ring buffer reader is an async task: it decodes records and `try_send`s them into a bounded channel (`agent.channel_capacity`). When that channel is full it drops the record and counts it in `channel_dropped`, so the reader never waits. The kernel counts its own losses (`DROPS` → `kernel_dropped`). The pipeline runs on its own OS thread, because enrichment does blocking file I/O and hashing.
+
+**Stages** (`nexwarden-agent/src/`):
+
+| Stage | Module | Does |
+|---|---|---|
+| Enrich | `enrich/` | `/proc/<pid>`: exe link, SHA-256 of the running binary (cached per device, inode, mtime and size), args (truncated and redacted), uid/gid names from `/etc/passwd` and `/etc/group`, cgroup → systemd unit / container (docker, containerd, CRI-O, podman) / Kubernetes pod, and a parent chain up to 5 levels. If `/proc/<pid>` is gone (short-lived process), the record falls back to the exec-time kernel data and is marked `partial`. |
+| Classify | `identity.rs` | `ProcessIdentity` = (exe, sha256, long-lived `.service` unit, container image); `identity_id` = the first 8 bytes of SHA-256 over a versioned encoding. Writes `IDENTITY[tgid]` after every exec, or on first sight when the kernel has none, and never overwrites an identity that came from an operator or a fork. The write is bracketed by the `/proc` start time, so a reused PID never keeps another process's identity. Partial records reuse the last full identity of the same exe (`inferred`). |
+| Evaluate | `pipeline.rs` | Each connection becomes a flow key: (identity, direction, protocol, remote prefix, port), with the prefix set by `flows.ipv4_prefix`/`ipv6_prefix`. Denies, would-denies and audit-rule matches go to the decision log. |
+| Sink | `store.rs`, `pipeline.rs` | redb store: identities, flows aggregated in memory between commits, and the decision log, with count/age retention. Plus optional JSON lines on stdout. |
+
+**Caches.** Every cache is a `BoundedMap` with a fixed size (processes, hashes, identities by exe, container metadata), and the store's page cache is capped at 16 MiB. `cargo xtask soak` replays 1.5M warm-up events plus 1M measured events; RSS is checked to be flat (it measured 27,356 KiB at all 11 checkpoints).
+
+**Start-up.**
+1. Check capabilities (docs/PRIVILEGES.md).
+2. Load the programs, write `MODE`, pin maps and attach.
+3. Drop the capabilities only needed for attaching.
+4. Scan `/proc` to classify processes that are already running.
+5. Send `READY=1`.
+
+**Shutdown and fail-open (`agent.on_exit`).** On graceful shutdown the reader stops, the pipeline drains and commits, then:
+- `detach` (default): link fds close, so the kernel detaches every program, and the map pins are removed. A crash has the same effect, since the kernel closes the fds.
+- `keep`: every link is pinned under `<pin_dir>/links`, so programs stay attached in their last mode across crashes and restarts. A restarted agent attaches new links before releasing the old pins, so there is no unprotected gap.
+
+**Trust of `/proc`.** Event tgids are host PIDs. If `<host_root>/proc` belongs to another PID namespace (containers, WSL2), enrichment uses only kernel data, and `IDENTITY` is never written from it.
+
 ## Portability (one object, 5.15+)
 
 - **No kernel struct offsets are compiled in.** Data comes from helpers, the stable `bpf_sock`/`bpf_sock_addr` context ABI, and tracepoint records.
@@ -117,4 +149,8 @@ These sit between "every connection attributed" and what the current hooks can s
 - **No process to attribute:** kernel-originated traffic (NFS, in-kernel WireGuard, kernel threads) has no process and no hook here.
 - **Threads:** the fork tracepoint can't tell threads from processes, so threads get tid-keyed entries that are removed when the thread exits. If the leader exits while other threads live, the process entry goes away early.
 - **Shared listening ports:** `LISTENERS` is keyed by port, so SO_REUSEPORT groups and per-address listeners on one port resolve to the last `listen()`.
-- **Event loss:** a full ring buffer drops events. The kernel counts them in `DROPS` and the agent logs the loss every 5 s. The decision itself never depends on the ring buffer.
+- **Event loss:** a full ring buffer drops events (`kernel_dropped`), and so does a full pipeline channel (`channel_dropped`). Both appear in the periodic `metrics` log line. The decision itself never depends on either.
+- **First-time hashing:** the first sight of a large binary is hashed inline on the pipeline thread. A burst of new, large binaries can therefore fill the channel. Later sightings are cache hits.
+- **Short-lived processes:** those that exit before enrichment are `partial`, with no hash or container. Their identity is inferred from an earlier full sighting of the same executable, if there was one.
+- **Container metadata:** podman images aren't resolved, and pod names and namespaces come from runtime state files, not the Kubernetes API.
+- **Retention cadence:** retention runs every 60 s or every 64 commits. Between passes, the store can briefly exceed `max_entries`.

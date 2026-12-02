@@ -36,12 +36,17 @@ anyhow = { version = "1.0.100", default-features = false, features = ["std"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 tokio = { version = "1.54", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "tracing-log"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "tracing-log", "json"] }
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 libc = { version = "0.2", default-features = false }
 which = { version = "8.0", default-features = false, features = ["real-sys"] }
+caps = { version = "0.5", default-features = false }
+redb = { version = "5.0", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+tempfile = { version = "3", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "warn"

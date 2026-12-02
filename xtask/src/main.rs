@@ -42,6 +42,8 @@ enum Task {
     },
     /// Run the unit tests (userspace crates).
     Test,
+    /// Replay 1M synthetic events through the nexwardend pipeline and check memory stays flat.
+    Soak,
     /// Kernel integration test on this host (root; use a VM or privileged container).
     IntegrationTest {
         /// Skip building nexwardend.
@@ -138,6 +140,16 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Task::Test => cargo(&["test"]),
+        Task::Soak => cargo(&[
+            "test",
+            "--release",
+            "-p",
+            "nexwarden-agent",
+            "soak",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ]),
         Task::IntegrationTest { no_build, agent } => {
             if !no_build {
                 cargo(&["build", "-p", "nexwarden-agent"])?;

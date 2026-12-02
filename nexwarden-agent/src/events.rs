@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 NEXKERNEL
 
-//! Decodes ring buffer records and renders them as JSON lines.
+//! Decoding of ring buffer records and the names/formatting shared by the sinks.
 
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv6Addr},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nexwarden_common::{
-    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, ProcessInfo, direction, family,
-    flags, hook, kind, mode, proto, verdict,
+    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, family, flags, hook, kind, mode,
+    proto,
 };
-use serde::Serialize;
 
 /// A decoded ring buffer record.
+#[derive(Clone, Debug)]
 pub enum Event {
     /// Successful exec.
     Exec(Box<ExecEvent>),
@@ -47,61 +46,62 @@ impl Event {
 }
 
 /// Converts kernel CLOCK_MONOTONIC timestamps to wall-clock time.
+#[derive(Clone, Copy)]
 pub struct Clock {
     wall: SystemTime,
     mono_ns: u64,
 }
 
+/// CLOCK_MONOTONIC now, in nanoseconds.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid out-pointer to a timespec; CLOCK_MONOTONIC always exists on Linux,
+    // so the call cannot fail.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
 impl Clock {
     /// Samples both clocks now.
-    pub fn new() -> anyhow::Result<Self> {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: valid out-pointer to a timespec; CLOCK_MONOTONIC always exists on Linux.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-            anyhow::bail!(
-                "clock_gettime(CLOCK_MONOTONIC): {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let mono_ns = u64::try_from(ts.tv_sec)? * 1_000_000_000 + u64::try_from(ts.tv_nsec)?;
-        Ok(Self {
+    pub fn new() -> Self {
+        Self {
             wall: SystemTime::now(),
-            mono_ns,
-        })
+            mono_ns: monotonic_ns(),
+        }
     }
 
-    fn format(&self, ts_ns: u64) -> String {
-        let t = if ts_ns >= self.mono_ns {
+    /// Wall time of a kernel timestamp.
+    pub fn wall(&self, ts_ns: u64) -> SystemTime {
+        if ts_ns >= self.mono_ns {
             self.wall + Duration::from_nanos(ts_ns - self.mono_ns)
         } else {
             self.wall - Duration::from_nanos(self.mono_ns - ts_ns)
-        };
-        match jiff::Timestamp::try_from(t) {
+        }
+    }
+
+    /// RFC 3339 (microseconds) of a kernel timestamp.
+    pub fn format(&self, ts_ns: u64) -> String {
+        match jiff::Timestamp::try_from(self.wall(ts_ns)) {
             Ok(ts) => format!("{ts:.6}"),
             Err(_) => format!("mono+{ts_ns}ns"),
         }
     }
-}
 
-/// Userspace view of a process, from Exec events or the kernel PROCESS_TABLE.
-#[derive(Clone)]
-pub struct Proc {
-    /// Parent tgid (0 unknown).
-    pub ppid: u32,
-    /// Executable path, if known.
-    pub exe: Option<String>,
-}
+    /// Unix milliseconds of a kernel timestamp.
+    pub fn unix_ms(&self, ts_ns: u64) -> u64 {
+        self.wall(ts_ns)
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
 
-impl From<&ProcessInfo> for Proc {
-    fn from(p: &ProcessInfo) -> Self {
-        let exe = cstr(&p.filename);
-        Self {
-            ppid: p.ppid,
-            exe: (!exe.is_empty()).then_some(exe),
-        }
+    /// Unix nanoseconds of a kernel timestamp.
+    pub fn unix_ns(&self, ts_ns: u64) -> u64 {
+        self.wall(ts_ns)
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
     }
 }
 
@@ -111,55 +111,13 @@ pub fn cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-fn comm(b: &[u8; COMM_LEN]) -> String {
+/// Command name of an event.
+pub fn comm(b: &[u8; COMM_LEN]) -> String {
     cstr(b)
 }
 
-#[derive(Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum Out<'a> {
-    Exec {
-        time: String,
-        tgid: u32,
-        ppid: u32,
-        uid: u32,
-        gid: u32,
-        cgroup_id: u64,
-        comm: String,
-        filename: String,
-        truncated: bool,
-    },
-    Exit {
-        time: String,
-        tgid: u32,
-        comm: String,
-    },
-    Connect {
-        time: String,
-        hook: &'static str,
-        tgid: u32,
-        ppid: Option<u32>,
-        comm: String,
-        exe: Option<&'a str>,
-        uid: u32,
-        cgroup_id: u64,
-        identity_id: u64,
-        direction: &'static str,
-        family: &'static str,
-        protocol: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        local: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        remote: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        ethertype: Option<String>,
-        verdict: &'static str,
-        mode: &'static str,
-        flags: Vec<&'static str>,
-    },
-}
-
-fn hook_name(h: u8) -> &'static str {
+/// Name of a [`hook`].
+pub fn hook_name(h: u8) -> &'static str {
     match h {
         hook::CONNECT4 => "connect4",
         hook::CONNECT6 => "connect6",
@@ -172,7 +130,8 @@ fn hook_name(h: u8) -> &'static str {
     }
 }
 
-fn protocol_name(p: u8) -> String {
+/// Name of an IP protocol.
+pub fn protocol_name(p: u8) -> String {
     match p {
         proto::TCP => "tcp".into(),
         proto::UDP => "udp".into(),
@@ -183,7 +142,18 @@ fn protocol_name(p: u8) -> String {
     }
 }
 
-fn flag_names(f: u16) -> Vec<&'static str> {
+/// Name of an address family.
+pub fn family_name(f: u8) -> &'static str {
+    match f {
+        family::INET => "inet",
+        family::INET6 => "inet6",
+        family::PACKET => "packet",
+        _ => "other",
+    }
+}
+
+/// Names of the set [`flags`] bits.
+pub fn flag_names(f: u16) -> Vec<&'static str> {
     [
         (flags::UNKNOWN_IDENTITY, "unknown_identity"),
         (flags::WOULD_DENY, "would_deny"),
@@ -199,122 +169,6 @@ fn flag_names(f: u16) -> Vec<&'static str> {
     .collect()
 }
 
-/// `a.b.c.d:port` or `[v6]:port`; IPv4-mapped addresses print as IPv4.
-pub fn endpoint(addr: [u8; 16], port: u16) -> String {
-    let v6 = Ipv6Addr::from(addr);
-    match v6.to_ipv4_mapped() {
-        Some(v4) => format!("{v4}:{port}"),
-        None => format!("{}", std::net::SocketAddr::new(IpAddr::V6(v6), port)),
-    }
-}
-
-/// Keeps the process cache and renders events.
-pub struct Renderer {
-    clock: Clock,
-    procs: HashMap<u32, Proc>,
-}
-
-impl Renderer {
-    /// New renderer with an empty process cache.
-    pub fn new(clock: Clock) -> Self {
-        Self {
-            clock,
-            procs: HashMap::new(),
-        }
-    }
-
-    /// Renders one event as a JSON line. `lookup` resolves processes missing from the
-    /// cache (kernel PROCESS_TABLE, then /proc).
-    pub fn render(
-        &mut self,
-        ev: &Event,
-        lookup: impl FnOnce(u32) -> Option<Proc>,
-    ) -> serde_json::Result<String> {
-        let out = match ev {
-            Event::Exec(e) => {
-                let p = Proc::from(&e.info);
-                self.procs.insert(e.hdr.tgid, p);
-                Out::Exec {
-                    time: self.clock.format(e.hdr.ts_ns),
-                    tgid: e.hdr.tgid,
-                    ppid: e.info.ppid,
-                    uid: e.info.uid,
-                    gid: e.info.gid,
-                    cgroup_id: e.info.cgroup_id,
-                    comm: comm(&e.info.comm),
-                    filename: cstr(&e.info.filename),
-                    truncated: e.info.flags & flags::TRUNCATED != 0,
-                }
-            }
-            Event::Exit(e) => {
-                self.procs.remove(&e.hdr.tgid);
-                Out::Exit {
-                    time: self.clock.format(e.hdr.ts_ns),
-                    tgid: e.hdr.tgid,
-                    comm: comm(&e.comm),
-                }
-            }
-            Event::Connect(e) => return self.render_connect(e, lookup),
-        };
-        serde_json::to_string(&out)
-    }
-
-    fn render_connect(
-        &mut self,
-        e: &ConnectEvent,
-        lookup: impl FnOnce(u32) -> Option<Proc>,
-    ) -> serde_json::Result<String> {
-        let tgid = e.hdr.tgid;
-        if tgid != 0
-            && !self.procs.contains_key(&tgid)
-            && let Some(p) = lookup(tgid)
-        {
-            self.procs.insert(tgid, p);
-        }
-        let proc_ = self.procs.get(&tgid).filter(|_| tgid != 0);
-        let packet = e.family == family::PACKET;
-        let has_addrs = e.direction != direction::NONE;
-        let out = Out::Connect {
-            time: self.clock.format(e.hdr.ts_ns),
-            hook: hook_name(e.hook),
-            tgid,
-            ppid: proc_.map(|p| p.ppid).filter(|&p| p != 0),
-            comm: comm(&e.comm),
-            exe: proc_.and_then(|p| p.exe.as_deref()),
-            uid: e.uid,
-            cgroup_id: e.cgroup_id,
-            identity_id: e.identity_id,
-            direction: match e.direction {
-                direction::OUTBOUND => "outbound",
-                direction::INBOUND => "inbound",
-                _ => "none",
-            },
-            family: match e.family {
-                family::INET => "inet",
-                family::INET6 => "inet6",
-                family::PACKET => "packet",
-                _ => "other",
-            },
-            protocol: if packet {
-                "-".into()
-            } else {
-                protocol_name(e.protocol)
-            },
-            local: has_addrs.then(|| endpoint(e.local_addr, e.local_port)),
-            remote: has_addrs.then(|| endpoint(e.remote_addr, e.remote_port)),
-            ethertype: packet.then(|| format!("0x{:04x}", e.remote_port)),
-            verdict: if e.verdict == verdict::DENY {
-                "deny"
-            } else {
-                "allow"
-            },
-            mode: mode_name(u32::from(e.mode)),
-            flags: flag_names(e.flags),
-        };
-        serde_json::to_string(&out)
-    }
-}
-
 /// Human name of a [`mode`] value.
 pub fn mode_name(m: u32) -> &'static str {
     match m {
@@ -322,6 +176,15 @@ pub fn mode_name(m: u32) -> &'static str {
         mode::AUDIT => "audit",
         mode::ENFORCE => "enforce",
         _ => "unknown",
+    }
+}
+
+/// `a.b.c.d:port` or `[v6]:port`; IPv4-mapped addresses print as IPv4.
+pub fn endpoint(addr: [u8; 16], port: u16) -> String {
+    let v6 = Ipv6Addr::from(addr);
+    match v6.to_ipv4_mapped() {
+        Some(v4) => format!("{v4}:{port}"),
+        None => format!("{}", std::net::SocketAddr::new(IpAddr::V6(v6), port)),
     }
 }
 
@@ -346,5 +209,17 @@ mod tests {
         assert!(Event::decode(&buf[..40]).is_none());
         buf[..4].copy_from_slice(&99u32.to_ne_bytes());
         assert!(Event::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn clock_maps_monotonic_to_wall_time() {
+        let c = Clock::new();
+        let now = monotonic_ns();
+        let ms = c.unix_ms(now);
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(wall.abs_diff(ms) < 1000);
     }
 }

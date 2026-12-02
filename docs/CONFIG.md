@@ -1,0 +1,67 @@
+# Configuration
+
+`nexwardend` reads `/etc/nexwarden/config.toml`, or the path given with `--config`. If the file is missing, it uses the defaults below and logs a warning. Every key is optional: a file only needs the settings it changes. Unknown keys and invalid values are rejected at startup and on reload.
+
+Reload with `systemctl reload nexwardend` (or `kill -HUP <pid>`). A reload that fails validation is logged and ignored, and the running config stays in place. Settings marked **restart** are not applied by a reload: the agent logs which ones changed and keeps the old values until it restarts. Everything else takes effect immediately; `agent.mode` and `agent.unknown_action` are written to the kernel `MODE` map at once.
+
+Command-line flags (`--mode`, `--unknown`, `--state-dir`, `--pin-dir`, `--cgroup`, `--ringbuf-bytes`, `--stdout-events`) override the file. They're meant for tests and one-off runs.
+
+## Default configuration
+
+This block is checked by a unit test (`config::tests::documented_default_matches_code`), so it always matches the built-in defaults.
+
+```toml
+[agent]
+# learn | audit | enforce. Only "enforce" ever blocks traffic.
+mode = "learn"
+# allow | deny: action for processes the agent has not classified yet (enforce mode only).
+unknown_action = "allow"
+# detach | keep: what happens to the kernel programs when the agent exits or crashes.
+#   detach: programs detach with the process (also on a crash); nothing is enforced
+#           while the agent is down, and nothing is blocked by a stale policy.
+#   keep:   links and maps are pinned in pin_dir and stay attached in their last mode.
+on_exit = "detach"                          # restart (links are pinned, or not, at attach time)
+state_dir = "/var/lib/nexwarden"            # restart
+pin_dir = "/sys/fs/bpf/nexwarden"           # restart; needs bpffs mounted at /sys/fs/bpf
+cgroup = "/sys/fs/cgroup"                   # restart; cgroup v2 root = whole host
+ringbuf_bytes = 16777216                    # restart; power of two >= 4096
+channel_capacity = 65536                    # restart; events buffered before the pipeline
+metrics_interval_secs = 60                  # 0 disables the periodic metrics log line
+
+[enrich]
+host_root = "/"                             # restart; e.g. "/host" when running in a container
+max_ancestors = 5                           # parent chain depth recorded per process (max 16)
+max_args = 32                               # arguments kept per process
+max_arg_len = 256                           # characters kept per argument
+# Values of arguments whose key contains one of these (case-insensitive) are replaced by
+# "<redacted>": "--password x", "--password=x", "TOKEN=x", and URL user:password@ parts.
+redact_keys = ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "api-key", "auth", "credential", "private", "session", "cookie"]
+hash_max_bytes = 536870912                  # binaries larger than this are not hashed
+process_cache_entries = 16384               # restart
+hash_cache_entries = 8192                   # restart
+startup_scan = true                         # classify processes already running at startup
+
+[flows]
+ipv4_prefix = 32                            # remote IPv4 addresses aggregated to /32
+ipv6_prefix = 64                            # remote IPv6 addresses aggregated to /64
+max_entries = 1000000
+max_age_days = 90
+
+[decisions]
+log_allowed = false                         # by default only deny / would_deny / audit-rule
+max_entries = 1000000
+max_age_days = 30
+
+[log]
+format = "json"                             # restart; json | text
+level = "info"                              # tracing filter; RUST_LOG overrides it
+
+[sink]
+stdout_events = false                       # one enriched JSON line per event on stdout
+```
+
+## Notes
+
+- **Choosing `on_exit`:** pick `keep` only once the policy is trusted. With `keep` and `mode = "enforce"`, a crashed agent leaves enforcement running, but nothing classifies new processes. New binaries then hit `unknown_action`. Children that fork without exec'ing inherit their parent's identity in the kernel either way.
+- **Startup scan:** `startup_scan` classifies long-running services (sshd, PLC gateways, HMIs) that started before the agent. Without it they only get classified at their first network activity.
+- **Containerized agent:** set `host_root` when the agent runs in a container with the host's `/proc`, `/etc` and `/run` mounted under it. Enrichment from `/proc` is disabled automatically when that procfs doesn't belong to the host PID namespace, because event PIDs would not match it.

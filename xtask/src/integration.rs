@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 NEXKERNEL
 
-//! Host integration test for the kernel side. Needs root and a real kernel (VM,
-//! privileged container or a dev box); unknown processes stay allowed throughout,
-//! so it never cuts the host off the network.
+//! Host integration test for the kernel side and nexwardend. Needs root and a real
+//! kernel: run it in a VM (`cargo xtask vm-test`) or a privileged container. The
+//! enforcement phase switches the whole host to enforce mode with an empty policy
+//! for a few seconds; nexwardend classifies every process it can, so classified
+//! processes other than the probe are denied during that window too.
 //!
 //! 1. Attribution: `curl https://1.1.1.1` and `nc -u 8.8.8.8 53` must each produce a
 //!    connect event carrying the right tgid, comm and destination.
@@ -106,7 +108,13 @@ fn mount_bpffs() -> anyhow::Result<()> {
 
 fn start_agent(agent: &Path) -> anyhow::Result<(Guard, Receiver<Value>)> {
     let mut child = Command::new(agent)
-        .args(["--mode", "audit", "--pin-dir", PIN_DIR])
+        .args(["--mode", "audit", "--pin-dir", PIN_DIR, "--stdout-events"])
+        .args([
+            "--state-dir",
+            "/tmp/nexwarden-it-state",
+            "--config",
+            "/nonexistent/nexwarden-it.toml",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", agent.display()))?;

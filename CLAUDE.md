@@ -14,7 +14,7 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 |---|---|---|---|
 | `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
-| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads programs, reads ring buffers, runs the pipeline. `build.rs` compiles and embeds the eBPF object via `aya-build`. |
+| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `pipeline.rs`, `store.rs`), and handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model, parsing, validation. Pure Rust, **no eBPF/aya dependency**. |
 | `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
@@ -46,7 +46,8 @@ cargo xtask build-ebpf                   # eBPF object only (fast kernel-side ch
 cargo xtask run                          # build, then sudo -E nexwardend
 RUST_LOG=debug cargo xtask run           # more logging
 cargo test                               # unit tests (== cargo xtask test)
-cargo xtask integration-test             # root + real kernel (VM/privileged container): attribution + enforce
+cargo xtask soak                         # 1M-event pipeline soak (after 1.5M warm-up): memory must stay flat
+cargo xtask integration-test             # root + real kernel, VM/container only (briefly enforces host-wide)
 NW_IT_VERBOSE=1 cargo xtask integration-test   # also print every event the test skips
 cargo xtask vm-test                      # integration-test inside a QEMU guest, Ubuntu 22.04 = kernel 5.15
 cargo xtask vm-test --image <url>        # another cloud image (its directory must serve SHA256SUMS)
@@ -74,6 +75,12 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 - Decision logic lives in `nexwarden_common::decide` (host-testable), not inline in programs.
 - Event tgids are host-PID-namespace PIDs. Never resolve them through `/proc` unless the agent runs in the initial PID namespace.
 - Fail open: a zeroed `MODE` must mean learn / allow.
+- The ring buffer reader never blocks: hand off with `try_send`, and count drops.
+- Every in-memory cache is a `BoundedMap` (or otherwise hard-bounded). Anything stored gets a retention limit. `cargo xtask soak` must stay flat.
+- Enrichment that touches the filesystem takes the host root as a parameter, so it can be tested against `enrich::testfs::FakeHost`.
+- Never write `IDENTITY` from data you can't tie to the current holder of the pid (check the `/proc` start time). Never overwrite a non-zero identity except right after an exec.
+- New config keys go into `config.rs` *and* the ```toml block in docs/CONFIG.md; a unit test compares the two. Mark settings that need a restart in `Config::restart_required`.
+- Capability changes are reflected in `ops::required`, docs/PRIVILEGES.md and `packaging/nexwardend.service`.
 
 ## Kernel support
 

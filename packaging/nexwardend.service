@@ -1,0 +1,49 @@
+# NexWarden agent. Capabilities are explained in docs/PRIVILEGES.md.
+[Unit]
+Description=NexWarden process-aware network defense agent
+Documentation=https://github.com/NexKernelSecurity/NexWarden/blob/main/docs/PRIVILEGES.md
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/sbin/nexwardend --config /etc/nexwarden/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+# nexwardend pings only while its pipeline thread is alive and making progress.
+WatchdogSec=30
+TimeoutStopSec=30
+
+# Root uid (owns bpffs pins and the state dir), but only these capabilities.
+# nexwardend drops CAP_PERFMON and CAP_NET_ADMIN itself once the programs are attached.
+User=root
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+# Only needed on kernels < 5.11 (BPF memory charged to RLIMIT_MEMLOCK); harmless later.
+LimitMEMLOCK=infinity
+
+StateDirectory=nexwarden
+StateDirectoryMode=0700
+ConfigurationDirectory=nexwarden
+UMask=0077
+
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# The agent makes no network connections; AF_UNIX is for sd_notify.
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
