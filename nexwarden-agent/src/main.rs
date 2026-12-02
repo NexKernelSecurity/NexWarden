@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
-        "/nexwarden"
+        "/nexwarden-ebpf"
     )))
     .context("loading eBPF object (are you root / CAP_BPF+CAP_PERFMON?)")?;
 

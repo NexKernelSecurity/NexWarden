@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+# Single source of truth for the nightly used to build nexwarden-ebpf (read by
+# nexwarden-agent/build.rs, xtask and CI). Its LLVM major must match bpf-linker's
+# (bpf-linker 0.13.0 = LLVM 23). Bump both together.
+NEXWARDEN_EBPF_TOOLCHAIN = "nightly-2026-12-02"

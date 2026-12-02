@@ -12,7 +12,7 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 
 | Crate | Kind | License | Purpose |
 |---|---|---|---|
-| `nexwarden-ebpf` | `#![no_std]` bin, `bpfel-unknown-none` | GPL-2.0 OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
+| `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
 | `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads programs, reads ring buffers, runs the pipeline. `build.rs` compiles and embeds the eBPF object via `aya-build`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI. |
@@ -25,12 +25,14 @@ Every `.rs` file starts with an SPDX header (`// SPDX-License-Identifier: ...`) 
 
 ```sh
 # stable (pinned by rust-toolchain.toml) is installed automatically by rustup
-rustup toolchain install nightly --profile minimal --component rust-src   # eBPF needs -Z build-std
+rustup toolchain install nightly-2026-12-02 --profile minimal --component rust-src   # eBPF needs -Z build-std
 # bpf-linker: use the release binary (cargo install needs a system LLVM matching rustc nightly's)
 curl -sSfLO https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
 mkdir -p ~/.local/bin && tar --zstd -xf bpf-linker-x86_64-unknown-linux-musl.tar.zst -C ~/.local/bin
 # or: cargo binstall bpf-linker
 ```
+
+The eBPF nightly is pinned once, as `NEXWARDEN_EBPF_TOOLCHAIN` in `.cargo/config.toml`; `build.rs`, xtask and CI all read it. Its LLVM major (`rustc +<toolchain> -vV`) must match bpf-linker's (0.13.0 = LLVM 23), so bump the two together.
 
 On Windows, develop inside WSL2 (kernel 6.6 has BTF and works for loading programs).
 

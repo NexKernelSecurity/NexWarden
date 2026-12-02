@@ -1,6 +1,6 @@
-# Userspace builds on pinned stable. The eBPF crate is built by aya-build with
-# `cargo +nightly` (needs -Z build-std), so also install:
-#   rustup toolchain install nightly --component rust-src
+# Userspace builds on pinned stable. The eBPF crate is built by aya-build with the
+# nightly pinned in .cargo/config.toml (NEXWARDEN_EBPF_TOOLCHAIN; needs -Z build-std):
+#   rustup toolchain install nightly-2026-12-02 --profile minimal --component rust-src
 # and bpf-linker (see CLAUDE.md).
 [toolchain]
 channel = "1.100.1"

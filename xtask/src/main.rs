@@ -11,7 +11,7 @@ use clap::Parser;
 /// NexWarden developer tasks.
 #[derive(Parser)]
 enum Task {
-    /// Build only the eBPF object (nightly + bpf-linker), as a fast kernel-side check.
+    /// Build only the eBPF object (pinned nightly + bpf-linker), as a fast kernel-side check.
     BuildEbpf {
         /// Build in release mode.
         #[arg(long)]
@@ -52,8 +52,9 @@ fn cargo(args: &[&str]) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     match Task::parse() {
         Task::BuildEbpf { release } => {
+            let toolchain = format!("+{}", env!("NEXWARDEN_EBPF_TOOLCHAIN"));
             let mut args = vec![
-                "+nightly",
+                toolchain.as_str(),
                 "build",
                 "-p",
                 "nexwarden-ebpf",
@@ -65,7 +66,7 @@ fn main() -> anyhow::Result<()> {
             if release {
                 args.push("--release");
             }
-            // `cargo +nightly` must be resolved by rustup, not the pinned CARGO path.
+            // `cargo +toolchain` must be resolved by rustup, not the pinned CARGO path.
             let status = Command::new("cargo")
                 .args(&args)
                 .status()

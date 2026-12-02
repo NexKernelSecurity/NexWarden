@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 // Copyright 2026 NEXKERNEL
 
 //! NexWarden kernel-side programs.
@@ -7,8 +7,6 @@
 
 #![no_std]
 #![no_main]
-// Program macros generate undocumented wrapper fns; programs are documented on the inner fn.
-#![allow(missing_docs)]
 
 use aya_ebpf::{
     helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid},
@@ -20,8 +18,11 @@ use aya_log_ebpf::info;
 use nexwarden_common as _;
 
 /// Fires on every successful `execve`; logs tgid, uid and the new command name.
+///
+/// Not `pub`: the macro's exported wrapper has no docs, and the loader finds programs
+/// by ELF symbol, not Rust visibility.
 #[tracepoint]
-pub fn nexwarden_exec(ctx: TracePointContext) -> u32 {
+fn nexwarden_exec(ctx: TracePointContext) -> u32 {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let uid = bpf_get_current_uid_gid() as u32;
     match bpf_get_current_comm() {
