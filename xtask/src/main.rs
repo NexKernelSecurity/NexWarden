@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "linux")]
 mod integration;
+#[cfg(target_os = "linux")]
+mod vm;
 
 use std::{
     path::{Path, PathBuf},
@@ -49,8 +51,22 @@ enum Task {
         #[arg(long)]
         agent: Option<PathBuf>,
     },
-    /// Run integration-test inside VMs across a kernel matrix (not implemented yet).
-    VmTest,
+    /// Run integration-test inside a QEMU guest (default: Ubuntu 22.04, kernel 5.15).
+    VmTest {
+        /// Cloud image URL (qcow2) whose directory serves SHA256SUMS. The default,
+        /// Ubuntu 22.04 LTS, ships the 5.15 GA kernel with BTF and cgroup v2.
+        #[arg(
+            long,
+            default_value = "https://cloud-images.ubuntu.com/releases/jammy/release/ubuntu-22.04-server-cloudimg-amd64.img"
+        )]
+        image: String,
+        /// Overall timeout in seconds (boot + test).
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Skip building the static guest binaries.
+        #[arg(long)]
+        no_build: bool,
+    },
 }
 
 fn target_dir() -> PathBuf {
@@ -132,9 +148,37 @@ fn main() -> anyhow::Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("integration-test needs Linux (agent: {})", agent.display())
         }
-        Task::VmTest => bail!(
-            "vm-test is not implemented yet: it will run `integration-test` in VMs \
-             (kernel matrix 5.15 / 6.1 / 6.6+); run integration-test in a VM or privileged container"
-        ),
+        Task::VmTest {
+            image,
+            timeout,
+            no_build,
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                if !no_build {
+                    let t = vm::MUSL;
+                    cargo(&[
+                        "build",
+                        "--release",
+                        "--target",
+                        t,
+                        "-p",
+                        "nexwarden-agent",
+                        "-p",
+                        "xtask",
+                    ])?;
+                }
+                vm::vm_test(&vm::Opts {
+                    image,
+                    timeout: std::time::Duration::from_secs(timeout),
+                    bins: target_dir().join(vm::MUSL).join("release"),
+                    dir: target_dir().join("vm"),
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            bail!(
+                "vm-test needs a Linux host (image {image}, timeout {timeout}s, no_build {no_build})"
+            )
+        }
     }
 }

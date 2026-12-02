@@ -48,11 +48,15 @@ RUST_LOG=debug cargo xtask run           # more logging
 cargo test                               # unit tests (== cargo xtask test)
 cargo xtask integration-test             # root + real kernel (VM/privileged container): attribution + enforce
 NW_IT_VERBOSE=1 cargo xtask integration-test   # also print every event the test skips
+cargo xtask vm-test                      # integration-test inside a QEMU guest, Ubuntu 22.04 = kernel 5.15
+cargo xtask vm-test --image <url>        # another cloud image (its directory must serve SHA256SUMS)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check
 AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable
 ```
+
+`vm-test` needs `qemu-system-x86`, `qemu-utils` and `genisoimage` (apt names), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`.
 
 `nexwarden-ebpf` is not a default member; never build it for the host target directly.
 
@@ -75,7 +79,7 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 
 Minimum: **Linux 5.15 LTS with BTF** (`CONFIG_DEBUG_INFO_BTF=y`, `/sys/kernel/btf/vmlinux` present). The baseline gives tracepoints, kprobes/fentry, BPF ring buffer (5.8), cgroup `connect4/6`/`sendmsg` and `cgroup_skb` hooks, BPF LSM (5.7, needs `lsm=...,bpf` at boot) and `bpf_d_path` (5.10).
 
-The current programs use only features available on 5.15: cgroup sock_addr and sock_create links, tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. They're verified on 6.6; a real 5.15 run is still pending.
+The current programs use only features available on 5.15: cgroup sock_addr and sock_create links, tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. `cargo xtask integration-test` passes on 5.15.0-203-generic (Ubuntu 22.04, via `cargo xtask vm-test`) and on 6.6 (WSL2).
 
 Features that need newer kernels must detect support at runtime and degrade cleanly:
 

@@ -105,7 +105,7 @@ Notes for consumers:
 - **Tracepoint layouts are checked at load.** `nexwardend` reads `/sys/kernel/tracing/events/*/format` and refuses to attach a program whose fields moved (`nexwarden-agent/src/tracefs.rs`). Optional programs (`sys_enter_socket`) only warn.
 - **Helpers stay within 5.15.** Every helper used is available on 5.15 for its program type. Checked against the v5.15 sources: `get_current_pid_tgid`, `comm`, `cgroup_id` and `ringbuf_*` in sock_addr and sock programs.
 - **No 6.x-only feature is used**, so nothing needs a runtime probe yet. Any future one gets probed and listed in CLAUDE.md.
-- **Tested on 6.6 only.** Verified on 6.6 (WSL2); a real 5.15 run is still pending (`cargo xtask vm-test`).
+- **Tested on 5.15 and 6.6.** The integration test passes on 5.15.0-203-generic (Ubuntu 22.04 cloud image under QEMU, `cargo xtask vm-test`) and on 6.6 (WSL2). Other kernels can be checked with `vm-test --image <cloud image URL>`.
 
 ## Known gaps
 
