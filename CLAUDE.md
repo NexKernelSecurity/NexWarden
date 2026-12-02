@@ -56,7 +56,7 @@ cargo deny check
 AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable
 ```
 
-`vm-test` needs `qemu-system-x86`, `qemu-utils` and `genisoimage` (apt names), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`.
+`vm-test` needs `qemu-system-x86`, `qemu-utils` and `genisoimage` (apt names), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI runs `vm-test` on every push and PR after the `check` job: the image is cached per month, and the console is uploaded as an artifact on failure.
 
 `nexwarden-ebpf` is not a default member; never build it for the host target directly.
 
