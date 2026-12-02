@@ -51,10 +51,11 @@ pub struct Report {
     pub unknown_identity: u64,
 }
 
-/// Replays observed flows since `since_ms` against `policy`. DNS rules match the
-/// names observed on the host.
+/// Replays observed flows since `since_ms` against `policy`. DNS rules match every
+/// answer observed on the host (the agent scopes them per process, so this can
+/// under-report what enforce mode blocks).
 pub fn diff(policy: &Policy, obs: &Observed, since_ms: u64) -> Report {
-    let resolve = |n: &str| obs.addrs_of(n);
+    let resolve = |n: &str, _: &crate::identity::ProcessIdentity| obs.addrs_of(n);
     let mut rep = Report::default();
     for f in obs.flows_since(since_ms) {
         let Some(id) = obs.identity(f.identity) else {

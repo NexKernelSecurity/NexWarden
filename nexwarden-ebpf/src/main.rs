@@ -460,6 +460,57 @@ fn nw_sendmsg6(ctx: SockAddrContext) -> i32 {
 
 // ------------------------------------------------------------------- observe-only hooks
 
+/// A DNS answer (UDP from port 53) being read by a process: reports who read it
+/// on which local port, so userspace can scope learned answers to that process.
+/// Never changes the datagram's address and never denies.
+#[inline(always)]
+fn on_recvmsg(sa: &bpf_sock_addr, hook: u8, fam: u8, server: [u8; 16], v6: bool) -> i32 {
+    if user_port(sa) != 53 {
+        return 1;
+    }
+    let flow = Flow {
+        protocol: proto::UDP,
+        direction: direction::NONE,
+        port: 53,
+        addr: server,
+    };
+    observe(
+        current_tgid(),
+        bpf_get_current_uid_gid() as u32,
+        // SAFETY: helper with no preconditions.
+        unsafe { bpf_get_current_cgroup_id() },
+        current_comm(),
+        hook,
+        fam,
+        flow,
+        sk_local(sa, v6),
+        0,
+    );
+    1
+}
+
+/// UDP recvmsg() with a source address over IPv4.
+#[cgroup_sock_addr(recvmsg4)]
+fn nw_recvmsg4(ctx: SockAddrContext) -> i32 {
+    // SAFETY: context pointer provided by the kernel for this program type.
+    let sa = unsafe { &*ctx.sock_addr };
+    on_recvmsg(
+        sa,
+        hook::RECVMSG4,
+        family::INET,
+        ipv4_mapped(sa.user_ip4.to_ne_bytes()),
+        false,
+    )
+}
+
+/// UDP recvmsg() with a source address over IPv6 (including IPv4-mapped).
+#[cgroup_sock_addr(recvmsg6)]
+fn nw_recvmsg6(ctx: SockAddrContext) -> i32 {
+    // SAFETY: context pointer provided by the kernel for this program type.
+    let sa = unsafe { &*ctx.sock_addr };
+    on_recvmsg(sa, hook::RECVMSG6, family::INET6, ip6(sa.user_ip6), true)
+}
+
 #[inline(always)]
 fn observe(
     tgid: u32,

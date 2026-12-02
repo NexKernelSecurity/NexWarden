@@ -65,7 +65,8 @@ stdout_events = false                       # one enriched JSON line per event o
 path = "/etc/nexwarden/policy.yaml"
 
 [dns]
-sniff = true                                # restart; learn answers from DNS responses (CAP_NET_RAW at start)
+sniff = true                                # restart; learn answers from DNS responses, per process (CAP_NET_RAW at start)
+resolve = true                              # also resolve policy names in the agent (counts for every selected process)
 resolv_conf = "/etc/resolv.conf"            # restart; nameservers for resolving policy names
 min_ttl_secs = 30                           # answers are kept at least this long (+5 min grace)
 max_ttl_secs = 3600                         # policy names are re-resolved at least this often

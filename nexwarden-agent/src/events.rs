@@ -126,6 +126,8 @@ pub fn hook_name(h: u8) -> &'static str {
         hook::SOCK_CREATE => "sock_create",
         hook::INET_ACCEPT => "inet_accept",
         hook::PACKET_SOCKET => "packet_socket",
+        hook::RECVMSG4 => "recvmsg4",
+        hook::RECVMSG6 => "recvmsg6",
         _ => "unknown",
     }
 }

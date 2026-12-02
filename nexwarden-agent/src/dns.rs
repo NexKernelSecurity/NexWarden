@@ -3,20 +3,24 @@
 
 //! DNS for policies with `dns:` targets.
 //!
-//! - **Resolver**: names used by the policy are resolved via the nameservers in
-//!   `/etc/resolv.conf` (A and AAAA, plain UDP) and refreshed when their TTL runs out.
-//! - **Sniffer**: an AF_PACKET socket with a classic BPF filter receives UDP
-//!   packets from source port 53 (on every interface, including the loopback hop
-//!   from a local stub like systemd-resolved) and records which names resolved to
-//!   which addresses, so `dns:` rules follow the answers applications really got.
+//! - **Resolver** (`dns.resolve`): names used by the policy are resolved via the
+//!   nameservers in `/etc/resolv.conf` (A and AAAA, plain UDP) and refreshed when
+//!   their TTL runs out. These addresses count for every process a rule selects.
+//! - **Sniffer** (`dns.sniff`): an AF_PACKET socket with a classic BPF filter
+//!   receives UDP packets from source port 53 (on every interface, including the
+//!   loopback hop from a local stub like systemd-resolved). The pipeline pairs
+//!   each answer (server, client port) with the kernel's `recvmsg` event for the
+//!   same server and local port, which names the process that read it: the
+//!   addresses then count only for that process's identity.
 //!
-//! Limits: answers are host-wide, not per process; DNS over TCP, DoT/DoH, IPv6
-//! extension headers and fragmented responses are not seen; an application can
-//! connect to a fresh answer before the policy is updated (first connection to a
-//! new IP of a round-robin name may be denied; retries succeed).
+//! Limits: DNS over TCP, DoT/DoH, IPv6 extension headers and fragmented responses
+//! are not seen; answers read without asking for the source address (`recv()` on
+//! a connected socket, e.g. Go's resolver) are not attributed and do not extend
+//! the policy; an application can connect to a fresh answer before the policy is
+//! updated (the first connection to a new address may be denied; retries succeed).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, SocketAddr, UdpSocket},
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
     path::Path,
@@ -46,7 +50,14 @@ pub enum Update {
     /// Our own query for a policy name.
     Resolved(Answer),
     /// A response seen on the wire.
-    Observed(Answer),
+    Observed {
+        /// The answer.
+        answer: Answer,
+        /// Server it came from (16 bytes, IPv4-mapped).
+        server: [u8; 16],
+        /// Client (destination) port.
+        port: u16,
+    },
 }
 
 // ------------------------------------------------------------------- wire format
@@ -143,17 +154,28 @@ pub fn parse_response(b: &[u8]) -> Option<(u16, Answer)> {
     (!addrs.is_empty()).then_some((id, Answer { name, addrs, ttl }))
 }
 
-/// UDP payload of an IPv4/IPv6 packet from source port 53.
-fn udp_payload(pkt: &[u8]) -> Option<&[u8]> {
-    let (start, proto) = match pkt.first()? >> 4 {
-        4 => (usize::from(pkt.first()? & 0x0f) * 4, *pkt.get(9)?),
-        6 => (40, *pkt.get(6)?),
+/// Source address, destination port and UDP payload of an IPv4/IPv6 packet
+/// from source port 53.
+fn udp_payload(pkt: &[u8]) -> Option<([u8; 16], u16, &[u8])> {
+    let (start, proto, src) = match pkt.first()? >> 4 {
+        4 => {
+            let a: [u8; 4] = pkt.get(12..16)?.try_into().ok()?;
+            (
+                usize::from(pkt.first()? & 0x0f) * 4,
+                *pkt.get(9)?,
+                addr16(a.into()),
+            )
+        }
+        6 => {
+            let a: [u8; 16] = pkt.get(8..24)?.try_into().ok()?;
+            (40, *pkt.get(6)?, addr16(std::net::Ipv6Addr::from(a).into()))
+        }
         _ => return None,
     };
     if proto != 17 || be16(pkt, start)? != 53 {
         return None;
     }
-    pkt.get(start + 8..)
+    Some((src, be16(pkt, start + 2)?, pkt.get(start + 8..)?))
 }
 
 // --------------------------------------------------------------------- resolver
@@ -336,17 +358,35 @@ pub fn spawn_sniffer(
         .spawn(move || {
             let mut buf = vec![0u8; 65_536];
             loop {
-                // SAFETY: buf is valid for buf.len() bytes for the duration of the call.
-                let n =
-                    unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if n <= 0 {
+                // SAFETY: zeroed sockaddr_ll is a valid value.
+                let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+                let mut len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+                // SAFETY: buf and from are valid for the given lengths during the call.
+                let n = unsafe {
+                    libc::recvfrom(
+                        fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        0,
+                        (&raw mut from).cast(),
+                        &raw mut len,
+                    )
+                };
+                // Loopback delivers every packet twice; keep the receive side.
+                if n <= 0 || from.sll_pkttype == libc::PACKET_OUTGOING {
                     continue; // timeout or EINTR: loop (and notice a closed channel below)
                 }
-                let Some(ans) = udp_payload(&buf[..n as usize]).and_then(parse_response) else {
+                let Some((server, port, answer)) = udp_payload(&buf[..n as usize])
+                    .and_then(|(s, p, b)| Some((s, p, parse_response(b)?.1)))
+                else {
                     continue;
                 };
                 if matches!(
-                    tx.try_send(Update::Observed(ans.1)),
+                    tx.try_send(Update::Observed {
+                        answer,
+                        server,
+                        port
+                    }),
                     Err(TrySendError::Disconnected(_))
                 ) {
                     return;
@@ -355,27 +395,118 @@ pub fn spawn_sniffer(
         })
 }
 
+// ---------------------------------------------------------------------- pairing
+
+/// A sniffed answer and the kernel's report of a process reading it are paired
+/// when they are this close in time.
+const PAIR_WINDOW_MS: u64 = 3_000;
+/// Unpaired entries kept per side.
+const PAIR_MAX: usize = 1024;
+
+/// Pairs sniffed answers with `recvmsg` events (same server, same client port),
+/// whichever arrives first. Each side is matched at most once, oldest first.
+#[derive(Default)]
+pub struct Pairing {
+    reads: VecDeque<(u64, [u8; 16], u16, u64)>,
+    answers: VecDeque<(u64, [u8; 16], u16, Answer)>,
+}
+
+impl Pairing {
+    /// A process of `identity` read a datagram from `server` on local `port`.
+    /// Returns the answer it read, if already sniffed.
+    pub fn read(
+        &mut self,
+        now_ms: u64,
+        server: [u8; 16],
+        port: u16,
+        identity: u64,
+    ) -> Option<(Answer, u64)> {
+        self.expire(now_ms);
+        if let Some(i) = self
+            .answers
+            .iter()
+            .position(|a| a.1 == server && a.2 == port)
+        {
+            return self.answers.remove(i).map(|a| (a.3, identity));
+        }
+        if self.reads.len() >= PAIR_MAX {
+            self.reads.pop_front();
+        }
+        self.reads.push_back((now_ms, server, port, identity));
+        None
+    }
+
+    /// An answer from `server` to client `port` was sniffed. Returns it with the
+    /// identity that read it, if already reported.
+    pub fn answer(
+        &mut self,
+        now_ms: u64,
+        server: [u8; 16],
+        port: u16,
+        answer: Answer,
+    ) -> Option<(Answer, u64)> {
+        self.expire(now_ms);
+        if let Some(i) = self.reads.iter().position(|r| r.1 == server && r.2 == port) {
+            return self.reads.remove(i).map(|r| (answer, r.3));
+        }
+        if self.answers.len() >= PAIR_MAX {
+            self.answers.pop_front();
+        }
+        self.answers.push_back((now_ms, server, port, answer));
+        None
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        let old = |t: u64| t + PAIR_WINDOW_MS < now_ms;
+        while self.reads.front().is_some_and(|r| old(r.0)) {
+            self.reads.pop_front();
+        }
+        while self.answers.front().is_some_and(|a| old(a.0)) {
+            self.answers.pop_front();
+        }
+    }
+}
+
 // ------------------------------------------------------------------------ cache
 
-/// Current addresses of the names a policy uses.
+/// Address -> expiry (Unix ms).
+type Addrs = BTreeMap<[u8; 16], u64>;
+
+/// Current addresses of the names a policy uses: resolved by the agent (valid for
+/// every identity) and learned per identity from answers its processes read.
 #[derive(Default)]
 pub struct Cache {
-    names: HashMap<String, BTreeMap<[u8; 16], u64>>,
+    names: HashMap<String, Addrs>,
+    learned: HashMap<(String, u64), Addrs>,
 }
 
 /// Addresses stay this long after their TTL (applications cache answers longer
 /// than they should; existing connections are never affected either way).
 const GRACE_MS: u64 = 300_000;
-/// Addresses kept per name.
+/// Addresses kept per name (and per name and identity).
 const MAX_ADDRS: usize = 256;
+/// (name, identity) pairs kept.
+const MAX_LEARNED: usize = 65_536;
 
 impl Cache {
-    /// Records an answer for a name the policy uses; returns whether a new address
-    /// appeared.
-    pub fn update(&mut self, a: &Answer, now_ms: u64, min_ttl: u32) -> bool {
-        let Some(set) = self.names.get_mut(&a.name) else {
+    /// Records an answer for a name the policy uses, resolved by the agent
+    /// (`who` = None) or read by a process of identity `who`; returns whether a
+    /// new address appeared.
+    pub fn update(&mut self, a: &Answer, who: Option<u64>, now_ms: u64, min_ttl: u32) -> bool {
+        if !self.names.contains_key(&a.name) {
             return false;
+        }
+        let set = match who {
+            None => self.names.get_mut(&a.name),
+            Some(id) => {
+                let key = (a.name.clone(), id);
+                if self.learned.len() >= MAX_LEARNED && !self.learned.contains_key(&key) {
+                    return false;
+                }
+                Some(self.learned.entry(key).or_default())
+            }
         };
+        let Some(set) = set else { return false };
         let until = now_ms + u64::from(a.ttl.max(min_ttl)) * 1000 + GRACE_MS;
         let mut changed = false;
         for addr in &a.addrs {
@@ -390,28 +521,56 @@ impl Cache {
     /// Drops expired addresses; returns whether anything changed.
     pub fn expire(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
-        for set in self.names.values_mut() {
+        for set in self.names.values_mut().chain(self.learned.values_mut()) {
             let before = set.len();
             set.retain(|_, until| *until > now_ms);
             changed |= set.len() != before;
         }
+        self.learned.retain(|_, s| !s.is_empty());
         changed
     }
 
     /// Sets the names to track (keeps what is known about names that stay).
     pub fn track(&mut self, names: &[String]) {
         self.names.retain(|n, _| names.contains(n));
+        self.learned.retain(|(n, _), _| names.contains(n));
         for n in names {
             self.names.entry(n.clone()).or_default();
         }
     }
 
-    /// Host prefixes of a name.
-    pub fn resolve(&self, name: &str) -> Vec<Cidr> {
-        self.names
+    /// Forgets the agent's own resolutions (`dns.resolve` turned off).
+    pub fn clear_resolved(&mut self) -> bool {
+        let mut changed = false;
+        for set in self.names.values_mut() {
+            changed |= !set.is_empty();
+            set.clear();
+        }
+        changed
+    }
+
+    /// Host prefixes of a name for an identity: the agent's resolutions plus what
+    /// that identity learned.
+    pub fn resolve(&self, name: &str, identity: u64) -> Vec<Cidr> {
+        let learned = self.learned.get(&(name.to_owned(), identity));
+        let mut all: Vec<[u8; 16]> = self
+            .names
             .get(name)
-            .map(|s| s.keys().map(|a| Cidr::host(*a)).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .chain(learned)
+            .flat_map(|s| s.keys().copied())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all.into_iter().map(Cidr::host).collect()
+    }
+
+    /// (resolved, learned) address counts.
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.names.values().map(BTreeMap::len).sum(),
+            self.learned.values().map(BTreeMap::len).sum(),
+        )
     }
 }
 
@@ -482,12 +641,16 @@ mod tests {
         ];
         v4.extend_from_slice(&[0, 53, 0xd4, 0x31, 0, 0, 0, 0]);
         v4.extend_from_slice(&dns);
-        assert_eq!(udp_payload(&v4), Some(&dns[..]));
+        let lo = addr16("127.0.0.53".parse().unwrap());
+        assert_eq!(udp_payload(&v4), Some((lo, 0xd431, &dns[..])));
         let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 17, 64];
         v6.extend_from_slice(&[0u8; 32]);
         v6.extend_from_slice(&[0, 53, 0xd4, 0x31, 0, 0, 0, 0]);
         v6.extend_from_slice(&dns);
-        assert_eq!(udp_payload(&v6), Some(&dns[..]));
+        assert_eq!(
+            udp_payload(&v6),
+            Some((addr16("::".parse().unwrap()), 0xd431, &dns[..]))
+        );
         v4[21] = 54; // source port 54
         assert_eq!(udp_payload(&v4), None);
     }
@@ -513,18 +676,67 @@ mod tests {
         let mut c = Cache::default();
         c.track(&["plc.example.com".into()]);
         let (_, a) = parse_response(&response()).unwrap();
-        assert!(c.update(&a, 1_000, 30));
-        assert!(!c.update(&a, 2_000, 30));
-        assert_eq!(c.resolve("plc.example.com").len(), 2);
+        assert!(c.update(&a, None, 1_000, 30));
+        assert!(!c.update(&a, None, 2_000, 30));
+        assert_eq!(c.resolve("plc.example.com", 7).len(), 2);
         let other = Answer {
             name: "untracked.example".into(),
             ..a.clone()
         };
-        assert!(!c.update(&other, 0, 30));
+        assert!(!c.update(&other, None, 0, 30));
+        assert!(!c.update(&other, Some(7), 0, 30));
         // The second sighting (t=2000) extended the lifetime.
         assert!(!c.expire(2_000 + 30_000 + GRACE_MS - 1));
         assert!(c.expire(2_000 + 30_000 + GRACE_MS + 1));
-        assert!(c.resolve("plc.example.com").is_empty());
+        assert!(c.resolve("plc.example.com", 7).is_empty());
+    }
+
+    #[test]
+    fn pairs_answers_with_readers_in_either_order() {
+        let (_, a) = parse_response(&response()).unwrap();
+        let s = addr16("127.0.0.53".parse().unwrap());
+        let mut p = Pairing::default();
+        // Answer first, then the read.
+        assert!(p.answer(1_000, s, 40000, a.clone()).is_none());
+        assert!(p.read(1_001, s, 40001, 7).is_none(), "other port");
+        assert_eq!(p.read(1_002, s, 40000, 8), Some((a.clone(), 8)));
+        // Read first, then the answer; each pairs once.
+        assert_eq!(p.answer(1_003, s, 40001, a.clone()), Some((a.clone(), 7)));
+        assert!(p.answer(1_004, s, 40001, a.clone()).is_none());
+        // Stale entries do not pair.
+        assert!(p.read(1_004 + PAIR_WINDOW_MS + 1, s, 40001, 9).is_none());
+        let other = addr16("10.0.0.1".parse().unwrap());
+        assert!(
+            p.answer(1_004 + PAIR_WINDOW_MS + 2, other, 40001, a)
+                .is_none(),
+            "other server"
+        );
+    }
+
+    #[test]
+    fn learned_answers_count_only_for_their_identity() {
+        let mut c = Cache::default();
+        c.track(&["plc.example.com".into()]);
+        let (_, a) = parse_response(&response()).unwrap();
+        assert!(c.update(&a, Some(7), 1_000, 30));
+        assert_eq!(c.resolve("plc.example.com", 7).len(), 2);
+        assert!(c.resolve("plc.example.com", 8).is_empty());
+        assert_eq!(c.counts(), (0, 2));
+        let one = Answer {
+            addrs: a.addrs[..1].to_vec(),
+            ..a.clone()
+        };
+        assert!(c.update(&one, None, 1_000, 30));
+        assert_eq!(c.resolve("plc.example.com", 8).len(), 1);
+        assert_eq!(
+            c.resolve("plc.example.com", 7).len(),
+            2,
+            "union, deduplicated"
+        );
+        assert!(c.clear_resolved());
+        assert!(c.resolve("plc.example.com", 8).is_empty());
+        c.track(&[]);
+        assert_eq!(c.counts(), (0, 0));
     }
 
     #[test]

@@ -278,8 +278,12 @@ impl Default for PolicyCfg {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dns {
-    /// Learn answers from DNS responses on the wire (AF_PACKET; needs CAP_NET_RAW at start).
+    /// Learn answers from DNS responses on the wire (AF_PACKET; needs CAP_NET_RAW at start),
+    /// each for the identity of the process that read it.
     pub sniff: bool,
+    /// Also resolve policy names in the agent; those addresses count for every
+    /// process a rule selects.
+    pub resolve: bool,
     /// Nameservers for resolving policy names.
     pub resolv_conf: PathBuf,
     /// Lower bound on how long an answer is kept (seconds).
@@ -292,6 +296,7 @@ impl Default for Dns {
     fn default() -> Self {
         Self {
             sniff: true,
+            resolve: true,
             resolv_conf: "/etc/resolv.conf".into(),
             min_ttl_secs: 30,
             max_ttl_secs: 3600,

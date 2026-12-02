@@ -10,11 +10,12 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   - **Format:** YAML `nexwarden/v1` with process selectors (exe/unit/image globs, sha256, user), permissions (direction, protocol, CIDR or DNS name, ports and ranges) and `include` of rule packs.
   - **Validation:** strict parsing with `file:line:column` errors, a JSON Schema generated from the Rust types, and a lint pass (any-address allows, shadowed and overlapping rules).
   - **Compiler:** compiles to the kernel policy trie, proven equal to the reference semantics by a property test.
-- Kernel: two policy banks selected by `MODE.policy_gen` (atomic installs), per-identity coverage markers, `default_action` for identities no rule covers (flag `uncovered`).
-- `nexwardend`: policy engine (load on start and on SIGHUP, install into the inactive bank, reinstall for newly seen covered identities), `dns:` resolution with TTL refresh, learning DNS answers from responses (AF_PACKET + classic BPF filter), a stored DNS-name table, and a local API socket.
+- Kernel: two policy banks selected by `MODE.policy_gen` (atomic installs: the default action for identities no rule covers lives in the bank, flag `uncovered`, so the switch is one field), per-identity coverage markers.
+- Kernel: cgroup `recvmsg4`/`recvmsg6` hooks report which process reads a DNS answer (observe-only, UDP from port 53).
+- `nexwardend`: policy engine (load on start and on SIGHUP, install into the inactive bank, reinstall for newly seen covered identities), `dns:` resolution with TTL refresh (`dns.resolve`), per-process learning of DNS answers (AF_PACKET + classic BPF filter, paired with the recvmsg hooks; an answer counts only for the identity that read it), a stored DNS-name table, and a local API socket.
 - Identities now include the user. The agent uses a reserved identity, allowed DNS to its nameservers.
 - `nexwarden` CLI: `policy validate`, `policy schema`, `policy generate` (minimal readable policy from learned flows: port ranges, prefix collapsing, DNS names, first/last-seen comments; golden-file tested), `policy diff` (what a policy would block, from the last N days; exit 2 if anything), `status`.
-- End-to-end test in `integration-test`/`vm-test`: learn 60 s, generate, validate, diff, enforce; learned traffic passes, a new destination from the same binary gets EPERM.
+- End-to-end tests in `integration-test`/`vm-test`: learn 60 s, generate, validate, diff, enforce (learned traffic passes, a new destination from the same binary gets EPERM); `dns:` rules on a real kernel (nothing allowed before an answer, allowed after the process's own answer, still denied for another identity under the same rule, allowed for it once the agent resolves the name).
 
 - `nexwardend` daemon pipeline:
   - **Reader:** a ring buffer reader task feeds a bounded channel; when it's full, events are dropped and counted, never waited on.

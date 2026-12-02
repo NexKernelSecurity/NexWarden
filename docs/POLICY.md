@@ -52,7 +52,7 @@ Processes the agent hasn't classified yet (no identity) get `agent.unknown_actio
 
 ## Validation
 
-`nexwarden policy validate policy.yaml` parses strictly: unknown keys are errors, and errors carry `file:line:column`. It then runs a lint pass:
+`nexwarden policy validate policy.yaml` parses strictly: unknown keys are errors, and every error carries `file:line:column`. Value checks (selectors, names, CIDRs, ports, DNS names) run while parsing; a duplicate rule name points at its second definition, and include problems (missing file, cycle, nesting deeper than 8) point at the `include` entry. It then runs a lint pass:
 - **warning:** an allow for any address (`0.0.0.0/0`, `::/0`).
 - **warning:** a permission shadowed by a broader one (same or broader selector, at least as strong an action), which therefore has no effect.
 - **info:** rules that can select the same process with overlapping permissions.
@@ -60,11 +60,17 @@ Processes the agent hasn't classified yet (no identity) get `agent.unknown_actio
 
 ## DNS names
 
-`dns:` targets are resolved by the agent through the nameservers in `/etc/resolv.conf`, honouring TTLs (`dns.min_ttl_secs`, `dns.max_ttl_secs`). With `dns.sniff` on, the agent also learns the answers applications actually received, from DNS responses on the wire. It uses an AF_PACKET socket that a classic BPF filter limits to UDP source port 53, so it also sees answers a local stub such as systemd-resolved hands to programs. Each new address installs a new policy generation. Addresses stay for their TTL plus 5 minutes, and existing connections are never cut.
+A `dns:` target allows the addresses the name resolves to, from two sources:
 
-Limits, by design kept simple:
-- **Host-wide, not per process:** if anything on the host resolved the name to an address, every rule with that name allows it.
+- **Learned per process** (`dns.sniff`, default on): the agent sees DNS responses on the wire through an AF_PACKET socket that a classic BPF filter limits to UDP source port 53 (so it also sees what a local stub such as systemd-resolved hands to programs), and the kernel reports which process read each answer (cgroup `recvmsg4`/`recvmsg6` hooks, matched on server and local port). An address learned this way is allowed only for the identity of the process that read it: if `/opt/gw` resolved `historian.plant.local`, another program selected by the same rule doesn't get that address from it.
+- **Resolved by the agent** (`dns.resolve`, default on): the agent resolves the policy's names itself through the nameservers in `/etc/resolv.conf`, honouring TTLs (`dns.min_ttl_secs`, `dns.max_ttl_secs`). These addresses are allowed for every identity the rule selects. Turn it off for the strictest setting: then only answers a process really read open anything for it.
+
+Each new address installs a new policy generation (at most one per second). Addresses stay for their TTL plus 5 minutes, and existing connections are never cut.
+
+Limits:
+- **Unattributed answers:** answers read without asking for the source address (`recv()` on a connected socket, as Go's built-in resolver does) can't be tied to a process, so they don't extend the policy. With `dns.resolve` on, such programs still get the agent's own resolution.
 - **Not visible:** DNS over TCP, DoT/DoH, responses carried with IPv6 extension headers, and fragmented responses are not seen.
+- **`policy diff`** matches `dns:` targets against every answer seen on the host, so it can under-report what enforce mode would block.
 - **Race on new addresses:** an application can connect to a brand-new answer (round-robin or CDN names) before the policy update lands. That first connection is denied in enforce mode; a retry succeeds.
 - **Prefer CIDRs:** on OT networks, with static addresses, `cidr:` is simpler and stricter.
 
@@ -84,6 +90,6 @@ Limits, by design kept simple:
 
 ## How a policy reaches the kernel
 
-`nexwardend` compiles the policy for every identity it has seen and writes the result into the inactive one of two kernel policy maps. It then flips `MODE.policy_gen` with a single array write. A decision reads the generation once, so it sees the old policy or the new one, never a mix. Generation and map choice are explained in docs/ARCHITECTURE.md.
+`nexwardend` compiles the policy for every identity it has seen and writes the result, including the default action, into the inactive one of two kernel policy maps. It then flips `MODE.policy_gen` with a single array write that changes nothing else. A decision reads the generation once, so it sees the old policy or the new one, never a mix. Generation and map choice are explained in docs/ARCHITECTURE.md.
 
 A newly seen program that the policy selects gets its entries installed before its identity is published to the kernel, so it is never briefly treated as not covered. The agent's own DNS lookups use a reserved identity that the compiler always allows to reach the configured nameservers on port 53.

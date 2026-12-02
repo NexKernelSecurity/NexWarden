@@ -6,7 +6,8 @@
 //!
 //! Atomicity: the kernel has two policy banks and reads `MODE.policy_gen` once per
 //! decision to pick one. A rebuild empties the inactive bank, fills it, then bumps
-//! `policy_gen` (and `default_action`) in a single array update. The previously
+//! `policy_gen` in a single array update; the bank carries its own default
+//! action, so that one 4-byte field switches the whole policy. The previously
 //! active bank is left alone until the next rebuild empties it, which gives any
 //! decision already in flight on the old bank all the time it needs.
 
@@ -56,6 +57,10 @@ pub struct PolicyStatus {
     pub covered: usize,
     /// Last load or install error (the previous policy stays installed).
     pub error: Option<String>,
+    /// Addresses of policy names resolved by the agent, at the last install.
+    pub dns_resolved: usize,
+    /// Addresses of policy names learned per identity, at the last install.
+    pub dns_learned: usize,
 }
 
 /// The policy engine.
@@ -67,6 +72,7 @@ pub struct Engine {
     names: Arc<Mutex<Vec<String>>>,
     nameservers: Vec<Cidr>,
     min_ttl: u32,
+    resolve: bool,
     dirty: bool,
     last_build: Option<Instant>,
     installed: bool,
@@ -88,6 +94,7 @@ impl Engine {
                 .map(|ip| Cidr::host(addr16(*ip)))
                 .collect(),
             min_ttl: cfg.dns.min_ttl_secs,
+            resolve: cfg.dns.resolve,
             dirty: false,
             last_build: None,
             installed: false,
@@ -109,6 +116,10 @@ impl Engine {
     pub fn load(&mut self, cfg: &Config, maps: &mut dyn KernelMaps) {
         self.path = cfg.policy.path.clone();
         self.min_ttl = cfg.dns.min_ttl_secs;
+        self.resolve = cfg.dns.resolve;
+        if !self.resolve {
+            self.cache.clear_resolved();
+        }
         let path = self.path.display().to_string();
         match load(&self.path) {
             Ok(p) => {
@@ -148,7 +159,7 @@ impl Engine {
             .collect();
         self.cache.track(&names);
         if let Ok(mut shared) = self.names.lock() {
-            *shared = names;
+            *shared = if self.resolve { names } else { Vec::new() };
         }
         self.install(maps);
     }
@@ -168,9 +179,13 @@ impl Engine {
         })
     }
 
-    /// Records a DNS answer; a new address of a policy name schedules a rebuild.
-    pub fn dns(&mut self, a: &dns::Answer, now_ms: u64) {
-        self.dirty |= self.cache.update(a, now_ms, self.min_ttl);
+    /// Records a DNS answer resolved by the agent (`who` = None) or read by a
+    /// process of identity `who`; a new address of a policy name schedules a rebuild.
+    pub fn dns(&mut self, a: &dns::Answer, who: Option<u64>, now_ms: u64) {
+        if who.is_none() && !self.resolve {
+            return; // a resolution still in flight when dns.resolve was turned off
+        }
+        self.dirty |= self.cache.update(a, who, now_ms, self.min_ttl);
     }
 
     /// Expires DNS answers and runs a pending (debounced) rebuild.
@@ -248,7 +263,7 @@ impl Engine {
                         },
                     ));
                 }
-                match compile(&p, &ids, &|n| self.cache.resolve(n)) {
+                match compile(&p, &ids, &|n, ident| self.cache.resolve(n, ident.id())) {
                     Ok(c) => c,
                     Err(e) => {
                         error!("policy not installed, keeping the previous one: {e}");
@@ -262,9 +277,12 @@ impl Engine {
             Ok(generation) => {
                 self.installed = self.policy.is_some();
                 let name = self.policy.as_ref().map(|p| p.metadata.name.clone());
-                info!(generation, entries = compiled.entries.len(), covered = compiled.covered.len(), policy = ?name, "policy installed");
+                let (dns_resolved, dns_learned) = self.cache.counts();
+                info!(generation, entries = compiled.entries.len(), covered = compiled.covered.len(), dns_resolved, dns_learned, policy = ?name, "policy installed");
                 self.set_status(|s| {
                     s.name = name;
+                    s.dns_resolved = dns_resolved;
+                    s.dns_learned = dns_learned;
                     s.generation = generation;
                     s.entries = compiled.entries.len();
                     s.covered = compiled.covered.len();
@@ -287,7 +305,6 @@ fn write_bank(c: &Compiled, maps: &mut dyn KernelMaps) -> anyhow::Result<u32> {
         maps.insert_policy(next, e)?;
     }
     maps.set_config(&nexwarden_common::Config {
-        default_action: c.default_action,
         policy_gen: next,
         ..cfg
     })?;
@@ -339,7 +356,6 @@ mod tests {
             .collect();
         let c = Compiled {
             entries,
-            default_action: m.cfg.default_action,
             ..Compiled::default()
         };
         let f = nexwarden_policy::eval::Flow {
@@ -359,7 +375,8 @@ mod tests {
         let mut m = FakeMaps::default();
         e.load(&cfg, &mut m);
         assert_eq!(m.cfg.policy_gen, 1);
-        assert_eq!(m.cfg.default_action, action::DENY);
+        // defaultAction: deny travels in the bank.
+        assert_eq!(decide(&m, 999, 443, proto::TCP, "1.1.1.1").0, verdict::DENY);
         // The agent's own DNS rule is always there.
         assert_eq!(
             decide(&m, AGENT_IDENTITY, 53, proto::UDP, "10.0.0.53").0,
@@ -413,7 +430,7 @@ mod tests {
             addrs: vec![addr16("10.9.9.9".parse().unwrap())],
             ttl: 60,
         };
-        e.dns(&ans, 1_000);
+        e.dns(&ans, None, 1_000);
         e.last_build = None; // debounce elapsed
         e.tick(&mut m, 1_000);
         assert_eq!(
@@ -427,6 +444,46 @@ mod tests {
             decide(&m, gw.id(), 123, proto::UDP, "10.9.9.9").0,
             verdict::DENY
         );
+    }
+
+    #[test]
+    fn learned_answers_only_extend_the_identity_that_read_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut cfg, mut e) = engine(d.path(), POLICY);
+        cfg.dns.resolve = false;
+        let mut m = FakeMaps::default();
+        e.load(&cfg, &mut m);
+        assert!(
+            e.names.lock().unwrap().is_empty(),
+            "the agent resolves nothing"
+        );
+        // Two identities selected by the same rule.
+        let gw = ident("/opt/gw");
+        let gw2 = ProcessIdentity {
+            user: Some("scada".into()),
+            ..ident("/opt/gw")
+        };
+        e.observe(gw.id(), &gw);
+        e.observe(gw2.id(), &gw2);
+        let ans = dns::Answer {
+            name: "ntp.plant.local".into(),
+            addrs: vec![addr16("10.9.9.9".parse().unwrap())],
+            ttl: 60,
+        };
+        e.dns(&ans, None, 1_000);
+        e.dns(&ans, Some(gw.id()), 1_000);
+        e.last_build = None;
+        e.tick(&mut m, 1_000);
+        assert_eq!(
+            decide(&m, gw.id(), 123, proto::UDP, "10.9.9.9").0,
+            verdict::ALLOW
+        );
+        assert_eq!(
+            decide(&m, gw2.id(), 123, proto::UDP, "10.9.9.9").0,
+            verdict::DENY
+        );
+        let s = e.status.lock().unwrap().clone();
+        assert_eq!((s.dns_resolved, s.dns_learned), (0, 1));
     }
 
     #[test]
@@ -449,7 +506,11 @@ mod tests {
         );
         std::fs::remove_file(&cfg.policy.path).unwrap();
         e.load(&cfg, &mut m);
-        assert_eq!((m.cfg.default_action, m.active().len()), (action::ALLOW, 0));
+        assert_eq!(m.active().len(), 0);
+        assert_eq!(
+            decide(&m, 999, 443, proto::TCP, "1.1.1.1").0,
+            verdict::ALLOW
+        );
     }
 
     #[test]
@@ -460,9 +521,6 @@ mod tests {
         e.load(&cfg, &mut m);
         cfg.agent.mode = crate::config::Mode::Enforce;
         e.set_mode(&cfg, &mut m);
-        assert_eq!(
-            (m.cfg.mode, m.cfg.default_action, m.cfg.policy_gen),
-            (mode::ENFORCE, action::DENY, 1)
-        );
+        assert_eq!((m.cfg.mode, m.cfg.policy_gen), (mode::ENFORCE, 1));
     }
 }

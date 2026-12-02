@@ -88,6 +88,8 @@ pub enum RuleAction {
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     /// Name.
+    #[serde(deserialize_with = "non_empty")]
+    #[schemars(length(min = 1))]
     pub name: String,
     /// Free text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,7 +105,7 @@ pub struct Metadata {
 /// Which processes a rule applies to. Every field given must match (AND); at least
 /// one is required. `exe`, `unit` and `image` are globs (`*` within a path
 /// segment, `**` across segments, `?` one character).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
     /// Executable path glob.
@@ -121,6 +123,71 @@ pub struct Selector {
     /// User name (or numeric uid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+}
+
+/// A string that must not be empty (checked while parsing, so errors carry a position).
+fn non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.trim().is_empty() {
+        return Err(de::Error::custom("name must not be empty"));
+    }
+    Ok(s)
+}
+
+/// Wire form of [`Selector`]; validated into it while parsing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSelector {
+    #[serde(default)]
+    exe: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+impl TryFrom<RawSelector> for Selector {
+    type Error = String;
+    fn try_from(r: RawSelector) -> Result<Self, String> {
+        let s = Self {
+            exe: r.exe,
+            sha256: r.sha256,
+            unit: r.unit,
+            image: r.image,
+            user: r.user,
+        };
+        if [&s.exe, &s.sha256, &s.unit, &s.image, &s.user]
+            .iter()
+            .all(|f| f.as_deref().is_none_or(str::is_empty))
+        {
+            return Err("a selector needs at least one of exe, sha256, unit, image, user".into());
+        }
+        if let Some(h) = &s.sha256
+            && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(format!("sha256 {h:?} must be 64 hex characters"));
+        }
+        if let Some(e) = &s.exe
+            && !(e.starts_with('/') || e.starts_with("comm:") || e.starts_with('*'))
+        {
+            return Err(format!(
+                "exe {e:?} must be an absolute path, a glob starting with `*`, or comm:<name>"
+            ));
+        }
+        Ok(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Selector {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        RawSelector::deserialize(d)?
+            .try_into()
+            .map_err(de::Error::custom)
+    }
 }
 
 /// Wire form of [`Permission`]; validated into it while parsing.
@@ -265,6 +332,8 @@ impl Serialize for Permission {
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     /// Unique name.
+    #[serde(deserialize_with = "non_empty")]
+    #[schemars(length(min = 1))]
     pub name: String,
     /// Free text.
     #[serde(default, skip_serializing_if = "Option::is_none")]

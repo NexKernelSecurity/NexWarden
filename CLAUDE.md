@@ -89,7 +89,7 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 
 Minimum: **Linux 5.15 LTS with BTF** (`CONFIG_DEBUG_INFO_BTF=y`, `/sys/kernel/btf/vmlinux` present). The baseline gives tracepoints, kprobes/fentry, BPF ring buffer (5.8), cgroup `connect4/6`/`sendmsg` and `cgroup_skb` hooks, BPF LSM (5.7, needs `lsm=...,bpf` at boot) and `bpf_d_path` (5.10).
 
-The current programs use only features available on 5.15: cgroup sock_addr and sock_create links, tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. `cargo xtask integration-test` passes on 5.15.0-203-generic (Ubuntu 22.04, via `cargo xtask vm-test`) and on 6.6 (WSL2).
+The current programs use only features available on 5.15: cgroup sock_addr and sock_create links, tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. `cargo xtask integration-test` passes on 5.15.0-203-generic (Ubuntu 22.04, via `cargo xtask vm-test`); on 6.6 (WSL2) the kernel phases pass, but the policy phases need a VM, since WSL2's /proc is not the host PID namespace and identities stay partial.
 
 Features that need newer kernels must detect support at runtime and degrade cleanly:
 

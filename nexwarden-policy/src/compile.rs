@@ -80,7 +80,7 @@ impl PolicyKeyOrd {
 pub struct Compiled {
     /// Entries, sorted.
     pub entries: Vec<Entry>,
-    /// `Config::default_action` for the kernel.
+    /// The bank's default action (also stored in `entries`).
     pub default_action: u32,
     /// Identities the policy covers.
     pub covered: BTreeSet<u64>,
@@ -141,6 +141,7 @@ fn later(b: Bucket) -> Vec<Bucket> {
 
 fn atoms(
     p: &Permission,
+    identity: &ProcessIdentity,
     rule: &str,
     act: RuleAction,
     resolve: Resolve<'_>,
@@ -148,7 +149,7 @@ fn atoms(
 ) -> Result<(), CompileError> {
     let cidrs = match &p.target {
         Target::Cidr(c) => vec![*c],
-        Target::Dns(n) => resolve(n),
+        Target::Dns(n) => resolve(n, identity),
     };
     let mut buckets: Vec<Bucket> = Vec::new();
     match (&p.ports, p.protocol) {
@@ -224,7 +225,7 @@ pub fn compile(
             let mut by_bucket: BTreeMap<Bucket, Vec<Atom>> = BTreeMap::new();
             for r in &rules {
                 for p in r.network.iter().filter(|p| p.direction == dir) {
-                    atoms(p, &r.name, r.action, resolve, &mut by_bucket)?;
+                    atoms(p, identity, &r.name, r.action, resolve, &mut by_bucket)?;
                 }
             }
             for (&b, own) in &by_bucket {
@@ -262,6 +263,19 @@ pub fn compile(
             }
         }
     }
+    // The default action travels with the bank, so switching banks switches it too.
+    let (dlen, d) = PolicyKey::default_action();
+    entries.insert(Entry {
+        prefix_len: dlen,
+        key: PolicyKeyOrd {
+            identity: 0,
+            protocol: d.protocol,
+            direction: 0,
+            port: 0,
+            addr: [0; 16],
+        },
+        action: out.default_action,
+    });
     if entries.len() > MAX_ENTRIES {
         return Err(CompileError::TooManyEntries(entries.len()));
     }
@@ -280,7 +294,6 @@ pub fn simulate(
     let cfg = nexwarden_common::Config {
         mode,
         unknown_action: action::ALLOW,
-        default_action: c.default_action,
         policy_gen: 0,
     };
     let flow = nexwarden_common::Flow {

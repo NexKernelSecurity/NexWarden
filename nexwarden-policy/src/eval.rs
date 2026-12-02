@@ -51,8 +51,9 @@ impl Outcome {
     }
 }
 
-/// DNS names to the host prefixes they currently resolve to.
-pub type Resolve<'a> = &'a dyn Fn(&str) -> Vec<Cidr>;
+/// DNS names to the host prefixes they currently resolve to *for an identity*
+/// (the agent scopes learned answers to the process that received them).
+pub type Resolve<'a> = &'a dyn Fn(&str, &ProcessIdentity) -> Vec<Cidr>;
 
 /// Whether a selector matches an identity.
 pub fn selector_matches(s: &Selector, id: &ProcessIdentity) -> bool {
@@ -73,8 +74,13 @@ pub fn selector_matches(s: &Selector, id: &ProcessIdentity) -> bool {
             .is_none_or(|u| id.user.as_deref() == Some(u.as_str()))
 }
 
-/// Whether a permission matches a flow.
-pub fn permission_matches(p: &Permission, f: &Flow, resolve: Resolve<'_>) -> bool {
+/// Whether a permission matches a flow of identity `id`.
+pub fn permission_matches(
+    p: &Permission,
+    f: &Flow,
+    id: &ProcessIdentity,
+    resolve: Resolve<'_>,
+) -> bool {
     p.direction == f.direction
         && p.protocol.matches(f.protocol)
         && match &p.ports {
@@ -83,7 +89,7 @@ pub fn permission_matches(p: &Permission, f: &Flow, resolve: Resolve<'_>) -> boo
         }
         && match &p.target {
             Target::Cidr(c) => c.contains(&f.addr),
-            Target::Dns(n) => resolve(n).iter().any(|c| c.contains(&f.addr)),
+            Target::Dns(n) => resolve(n, id).iter().any(|c| c.contains(&f.addr)),
         }
 }
 
@@ -97,7 +103,10 @@ pub fn evaluate(policy: &Policy, id: &ProcessIdentity, f: &Flow, resolve: Resolv
         .filter(|r| selector_matches(&r.selector, id))
     {
         covered = true;
-        if r.network.iter().any(|p| permission_matches(p, f, resolve)) {
+        if r.network
+            .iter()
+            .any(|p| permission_matches(p, f, id, resolve))
+        {
             best = best.max(Some(r.action));
         }
     }

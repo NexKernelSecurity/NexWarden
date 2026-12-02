@@ -50,6 +50,7 @@ flowchart LR
 | `nw_exit` | tracepoint `sched/sched_process_exit` | — | Exit (thread group leader only) |
 | `nw_connect4`, `nw_connect6` | cgroup `connect4`/`connect6` | yes (EPERM) | Connect |
 | `nw_sendmsg4`, `nw_sendmsg6` | cgroup `sendmsg4`/`sendmsg6` (unconnected UDP) | yes (EPERM) | Connect |
+| `nw_recvmsg4`, `nw_recvmsg6` | cgroup `recvmsg4`/`recvmsg6`, UDP from port 53 only | no (never rewrites the address) | Connect (`hook=recvmsg4/6`: the process reading a DNS answer, server and local port) |
 | `nw_sock_create` | cgroup `sock_create` (AF_INET/AF_INET6) | no | Connect (`hook=sock_create`, flags `raw_socket` for SOCK_RAW) |
 | `nw_socket` | tracepoint `syscalls/sys_enter_socket`, AF_PACKET only | no | Connect (`hook=packet_socket`) |
 | `nw_inet_state` | tracepoint `sock/inet_sock_set_state` | no | Connect (`hook=inet_accept`) |
@@ -69,7 +70,7 @@ Inbound attribution: the SYN_RECV → ESTABLISHED transition runs in softirq con
 | `PROCESS_TABLE` | LRU hash, 64 Ki | tgid → `ProcessInfo` | kernel |
 | `IDENTITY` | hash, 128 Ki (not LRU: eviction would change verdicts) | tgid → identity_id | userspace; kernel copies it on fork and clears it on exec and exit |
 | `POLICY_0`, `POLICY_1` | LPM tries, 64 Ki each (two banks) | `PolicyKey` → action | userspace (the inactive bank only) |
-| `MODE` | array[1] | `Config { mode, unknown_action, default_action, policy_gen }` | userspace |
+| `MODE` | array[1] | `Config { mode, unknown_action, policy_gen }` | userspace |
 | `LISTENERS` | LRU hash, 16 Ki | TCP port → `ListenerInfo` | kernel |
 | `SCRATCH` | per-CPU array[1] | `ProcessInfo` build buffer (too big for the stack) | kernel |
 
@@ -81,7 +82,7 @@ All shared types live in `nexwarden-common` with size, alignment and offset asse
 
 1. If there's no `IDENTITY` entry, use `Config::unknown_action` (default allow) and flag the event `unknown_identity`.
 2. Otherwise do LPM lookups, in the bank `policy_gen` selects, in this order: (protocol, port), then (protocol, any port), then (any protocol, any port). Within each, the longest address prefix wins.
-3. If nothing matches, look up the identity's coverage marker (reserved protocol 255). If it exists, the policy covers this identity but doesn't permit the flow: deny, flagged `no_rule`. If it doesn't, the policy doesn't cover the identity: `Config::default_action`, flagged `uncovered`.
+3. If nothing matches, look up the identity's coverage marker (reserved protocol 255). If it exists, the policy covers this identity but doesn't permit the flow: deny, flagged `no_rule`. If it doesn't, the policy doesn't cover the identity: the bank's default action, flagged `uncovered`. The default action is stored in the bank itself, as the marker of the reserved identity 0 (no entry: allow).
 4. `would_deny` is flagged whenever the policy says deny. The verdict is deny only in `enforce` mode, and only on hooks that can enforce (connect and sendmsg). `learn` and `audit` always allow.
 
 `PolicyKey` is `identity (8 bytes BE) | protocol | direction | port (BE) | address (16 bytes)`: byte arrays only, so there's no padding after the LPM `prefixlen`. IPv4 is stored IPv4-mapped (`::ffff:a.b.c.d`), so an IPv4 /24 rule has prefix length `96 + 96 + 24`. Direction is part of the key so inbound and outbound rules never collide. The port is the remote port for outbound and the local (service) port for inbound.
@@ -92,19 +93,19 @@ Zeroed `MODE` (learn, unknown = allow, uncovered = allow, bank 0) is fail-open b
 
 `nexwardend` compiles the YAML policy (`nexwarden-policy`) for every identity it has seen and installs it in four steps:
 1. Empty the inactive bank.
-2. Fill it.
-3. Write `MODE` once with the new `default_action` and `policy_gen + 1`.
+2. Fill it, default action included.
+3. Write `MODE` once, changing only `policy_gen` to `policy_gen + 1`.
 4. Leave the old bank untouched until the next install empties it.
 
 A decision reads `MODE` once and uses one bank throughout, so it sees either the whole old policy or the whole new one.
 
-**Why two banks and a generation, not a map of maps.** aya-ebpf has no map-of-maps type, and an outer-map swap also needs inner-map lifetime handling. A single 16-byte array write is atomic for the kernel's 4-byte field reads, and works on every supported kernel. The cost: up to twice the entries while switching, and a stray decision on the old bank right at the flip (the result is the old policy, which is exactly what it was until then).
+**Why two banks and a generation, not a map of maps.** aya-ebpf has no map-of-maps type, and an outer-map swap also needs inner-map lifetime handling. Everything a policy decides lives in its bank, so the switch is one 4-byte field; every `MODE` write changes a single field (mode changes keep `policy_gen`, installs keep the mode), and a 4-byte read never sees a torn value, and works on every supported kernel. The cost: up to twice the entries while switching, and a stray decision on the old bank right at the flip (the result is the old policy, which is exactly what it was until then).
 
 **Compilation.** The YAML semantics are "any matching permission of the covering rules allows; allow beats audit". The kernel lookup, by contrast, stops at the first bucket with a hit. So the compiler gives each bucket the narrower prefixes contributed by the less specific buckets, and gives every entry the strongest action of all permissions covering it. A property test checks this against the reference semantics (`nexwarden_policy::eval`) on 10,000 random policies. The test was itself checked by planting compiler bugs, which it caught.
 
 **New identities.** A newly classified identity that the policy selects triggers a reinstall before its `IDENTITY` entry is written. The startup scan collects everything first and installs once.
 
-**DNS.** `dns:` targets come from the agent's own lookups (resolv.conf nameservers, TTL-driven refresh) and, with `dns.sniff`, from DNS responses seen through a BPF-filtered AF_PACKET socket. A new address of a policy name schedules a reinstall, debounced to at most one per second. Limits are in docs/POLICY.md.
+**DNS.** `dns:` targets come from the agent's own lookups (`dns.resolve`: resolv.conf nameservers, TTL-driven refresh), valid for every identity a rule selects, and, with `dns.sniff`, from DNS responses seen through a BPF-filtered AF_PACKET socket. A sniffed answer counts only for the identity that read it: the pipeline pairs it (server address, client port, within 3 s, oldest first) with the `recvmsg` event of the process reading it. Unpaired answers go to the store for `policy generate` only. The compiler asks for a name's addresses per identity (`eval::Resolve`). A new address schedules a reinstall, debounced to at most one per second. Limits are in docs/POLICY.md.
 
 ## Local API and CLI
 

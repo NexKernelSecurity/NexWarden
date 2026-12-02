@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 NEXKERNEL
 
-//! Loading a policy file and its included rule packs, with strict parsing,
-//! `file:line:column` errors and semantic validation.
+//! Loading a policy file and its included rule packs, with strict parsing and
+//! `file:line:column` on every error.
+//!
+//! Checks of a single value (selectors, names, CIDRs, ports, ...) run while
+//! deserializing, so the YAML parser reports their position. Checks across rules
+//! (duplicate names) and include problems are located in the source text.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
-use crate::{
-    glob,
-    model::{DefaultAction, Metadata, PolicyFile, Rule, RulePackFile},
-};
+use crate::model::{DefaultAction, Metadata, PolicyFile, Rule, RulePackFile};
 
 /// Includes nest at most this deep.
 const MAX_INCLUDE_DEPTH: usize = 8;
@@ -31,7 +32,7 @@ pub struct Policy {
 /// Policy loading errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// YAML syntax or schema error at a position.
+    /// Syntax, schema or validation error at a position.
     #[error("{file}:{line}:{column}: {message}")]
     Parse {
         /// File.
@@ -43,17 +44,9 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
-    /// YAML error without a position.
+    /// Error the parser could not place (e.g. an empty document).
     #[error("{file}: {message}")]
     Syntax {
-        /// File.
-        file: String,
-        /// What is wrong.
-        message: String,
-    },
-    /// Semantic error (after parsing).
-    #[error("{file}: {message}")]
-    Invalid {
         /// File.
         file: String,
         /// What is wrong.
@@ -67,6 +60,58 @@ pub enum Error {
         /// Cause.
         source: std::io::Error,
     },
+}
+
+/// A source file, kept to locate errors found after parsing.
+struct Source {
+    file: String,
+    text: String,
+}
+
+impl Source {
+    /// An error at the first line (after `after`, if given) containing `needle`;
+    /// line 1 if it is not found.
+    fn error_at(&self, needle: &str, after: Option<&str>, nth: usize, message: String) -> Error {
+        let (line, column) = locate(&self.text, needle, after, nth).unwrap_or((1, 1));
+        Error::Parse {
+            file: self.file.clone(),
+            line,
+            column,
+            message,
+        }
+    }
+}
+
+/// 1-based (line, column) of the `nth` (1-based) line containing `needle`,
+/// counting only from the first line that starts with `after` (flow style keeps
+/// the values on that line).
+fn locate(text: &str, needle: &str, after: Option<&str>, nth: usize) -> Option<(usize, usize)> {
+    let mut armed = after.is_none();
+    let mut seen = 0;
+    for (i, line) in text.lines().enumerate() {
+        armed = armed || after.is_some_and(|a| line.trim_start().starts_with(a));
+        if !armed {
+            continue;
+        }
+        if let Some(col) = line.find(needle) {
+            seen += 1;
+            if seen == nth {
+                return Some((i + 1, col + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Where `name: <value>` appears for a rule (quoted or not, block or flow style).
+fn name_needle(text: &str, name: &str) -> String {
+    for q in ["", "\"", "'"] {
+        let n = format!("name: {q}{name}{q}");
+        if text.contains(&n) {
+            return n;
+        }
+    }
+    format!("name: {name}")
 }
 
 fn parse<T: serde::de::DeserializeOwned>(text: &str, file: &str) -> Result<T, Error> {
@@ -96,19 +141,20 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str, file: &str) -> Result<T, Er
 /// Parses a policy from text (no includes allowed: they need a file location).
 pub fn from_str(text: &str, origin: &str) -> Result<Policy, Error> {
     let f: PolicyFile = parse(text, origin)?;
-    if !f.include.is_empty() {
-        return Err(Error::Invalid {
-            file: origin.into(),
-            message: "include needs a policy loaded from a file".into(),
-        });
-    }
-    let p = Policy {
-        metadata: f.metadata,
-        default_action: f.default_action,
-        rules: f.rules,
+    let src = Source {
+        file: origin.into(),
+        text: text.into(),
     };
-    validate(&p, origin)?;
-    Ok(p)
+    if !f.include.is_empty() {
+        return Err(src.error_at(
+            "include",
+            None,
+            1,
+            "include needs a policy loaded from a file".into(),
+        ));
+    }
+    let rules: Vec<(Rule, usize)> = f.rules.into_iter().map(|r| (r, 0)).collect();
+    finish(f.metadata, f.default_action, rules, &[src])
 }
 
 /// Loads a policy file, resolving `include`s relative to the including file.
@@ -119,110 +165,100 @@ pub fn load(path: &Path) -> Result<Policy, Error> {
         source,
     })?;
     let f: PolicyFile = parse(&text, &file)?;
+    let mut sources = vec![Source { file, text }];
     let mut rules = Vec::new();
-    let mut stack = HashSet::from([canonical(path)]);
+    let mut stack = vec![canonical(path)];
     for inc in &f.include {
-        include(path, inc, &mut stack, 1, &mut rules)?;
+        include(path, 0, inc, &mut stack, &mut sources, &mut rules)?;
     }
-    rules.extend(f.rules);
-    let p = Policy {
-        metadata: f.metadata,
-        default_action: f.default_action,
-        rules,
-    };
-    validate(&p, &file)?;
-    Ok(p)
+    rules.extend(f.rules.into_iter().map(|r| (r, 0)));
+    finish(f.metadata, f.default_action, rules, &sources)
 }
 
 fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned())
 }
 
+/// Loads one included pack (and its includes). `from` is the including file and
+/// `from_idx` its index in `sources`.
 fn include(
     from: &Path,
+    from_idx: usize,
     inc: &str,
-    stack: &mut HashSet<PathBuf>,
-    depth: usize,
-    out: &mut Vec<Rule>,
+    stack: &mut Vec<PathBuf>,
+    sources: &mut Vec<Source>,
+    out: &mut Vec<(Rule, usize)>,
 ) -> Result<(), Error> {
-    let origin = from.display().to_string();
-    if depth > MAX_INCLUDE_DEPTH {
-        return Err(Error::Invalid {
-            file: origin,
-            message: format!("includes nest deeper than {MAX_INCLUDE_DEPTH}"),
-        });
+    let at = |sources: &Vec<Source>, message: String| {
+        sources[from_idx].error_at(inc, Some("include"), 1, message)
+    };
+    if stack.len() > MAX_INCLUDE_DEPTH {
+        return Err(at(
+            sources,
+            format!("includes nest deeper than {MAX_INCLUDE_DEPTH}"),
+        ));
     }
     let path = from.parent().unwrap_or(Path::new(".")).join(inc);
     let key = canonical(&path);
-    if !stack.insert(key.clone()) {
-        return Err(Error::Invalid {
-            file: origin,
-            message: format!("include cycle through {}", path.display()),
-        });
+    if stack.contains(&key) {
+        return Err(at(
+            sources,
+            format!("include cycle through {}", path.display()),
+        ));
     }
-    let file = path.display().to_string();
-    let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
-        file: file.clone(),
-        source,
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        at(
+            sources,
+            format!("cannot read included file {}: {e}", path.display()),
+        )
     })?;
+    let file = path.display().to_string();
     let pack: RulePackFile = parse(&text, &file)?;
+    sources.push(Source { file, text });
+    let idx = sources.len() - 1;
+    stack.push(key);
     for inner in &pack.include {
-        include(&path, inner, stack, depth + 1, out)?;
+        include(&path, idx, inner, stack, sources, out)?;
     }
-    out.extend(pack.rules);
-    stack.remove(&key);
+    stack.pop();
+    out.extend(pack.rules.into_iter().map(|r| (r, idx)));
     Ok(())
 }
 
-/// Semantic checks that need the whole policy.
-fn validate(p: &Policy, file: &str) -> Result<(), Error> {
-    let bad = |message: String| {
-        Err(Error::Invalid {
-            file: file.into(),
-            message,
-        })
-    };
-    if p.metadata.name.trim().is_empty() {
-        return bad("metadata.name must not be empty".into());
-    }
-    let mut names = HashSet::new();
-    for r in &p.rules {
-        if r.name.trim().is_empty() {
-            return bad("every rule needs a name".into());
-        }
-        if !names.insert(r.name.as_str()) {
-            return bad(format!("rule name {:?} is used twice", r.name));
-        }
-        let s = &r.selector;
-        if s.exe.is_none()
-            && s.sha256.is_none()
-            && s.unit.is_none()
-            && s.image.is_none()
-            && s.user.is_none()
-        {
-            return bad(format!(
-                "rule {:?}: the selector needs at least one of exe, sha256, unit, image, user",
-                r.name
-            ));
-        }
-        if let Some(h) = &s.sha256
-            && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return bad(format!(
-                "rule {:?}: sha256 must be 64 hex characters",
-                r.name
-            ));
-        }
-        if let Some(e) = &s.exe
-            && !(e.starts_with('/') || e.starts_with("comm:") || glob::is_glob(e))
-        {
-            return bad(format!(
-                "rule {:?}: exe {e:?} must be an absolute path or a glob",
-                r.name
+/// Cross-rule checks, then the policy.
+fn finish(
+    metadata: Metadata,
+    default_action: DefaultAction,
+    rules: Vec<(Rule, usize)>,
+    sources: &[Source],
+) -> Result<Policy, Error> {
+    // Rule names are unique across the policy and its packs. The error points at
+    // the second definition (its file and line).
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut per_file: HashMap<(usize, &str), usize> = HashMap::new();
+    for (r, src) in &rules {
+        let nth = per_file.entry((*src, r.name.as_str())).or_insert(0);
+        *nth += 1;
+        if let Some(prev) = first.insert(r.name.as_str(), *src) {
+            let s = &sources[*src];
+            let other = if prev == *src {
+                String::new()
+            } else {
+                format!(" (first defined in {})", sources[prev].file)
+            };
+            return Err(s.error_at(
+                &name_needle(&s.text, &r.name),
+                Some("rules"),
+                *nth,
+                format!("rule name {:?} is used twice{other}", r.name),
             ));
         }
     }
-    Ok(())
+    Ok(Policy {
+        metadata,
+        default_action,
+        rules: rules.into_iter().map(|(r, _)| r).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -281,6 +317,10 @@ mod tests {
         for (text, want) in [
             ("rules:\n  - { name: a, selector: {} }\n", "at least one of"),
             (
+                "rules:\n  - { name: \"\", selector: { user: x } }\n",
+                "must not be empty",
+            ),
+            (
                 "rules:\n  - { name: a, selector: { user: x } }\n  - { name: a, selector: { user: y } }\n",
                 "used twice",
             ),
@@ -303,6 +343,13 @@ mod tests {
         ] {
             let e = err(text);
             assert!(e.contains(want), "{text} -> {e}");
+            let pos: Vec<&str> = e.splitn(4, ':').collect();
+            assert!(
+                pos[0] == "t.yaml"
+                    && pos[1].parse::<usize>().is_ok_and(|l| l > 5)
+                    && pos[2].parse::<usize>().is_ok(),
+                "no position: {e}"
+            );
         }
     }
 
@@ -335,5 +382,27 @@ mod tests {
         );
         let e = load(&d.path().join("p.yaml")).unwrap_err().to_string();
         assert!(e.contains("include cycle"), "{e}");
+        assert!(
+            e.contains("ntp.yaml:4:"),
+            "cycle points at the include line: {e}"
+        );
+
+        // A duplicate across files points at the second definition.
+        w(
+            "packs/ntp.yaml",
+            "apiVersion: nexwarden/v1\nkind: RulePack\nmetadata: { name: ntp }\nrules:\n  - name: resolver\n    selector: { exe: /usr/sbin/chronyd }\n",
+        );
+        let e = load(&d.path().join("p.yaml")).unwrap_err().to_string();
+        assert!(
+            e.contains("dns.yaml:6:") && e.contains("used twice (first defined in"),
+            "{e}"
+        );
+
+        w(
+            "p.yaml",
+            &format!("{MIN}include:\n  - packs/missing.yaml\n"),
+        );
+        let e = load(&d.path().join("p.yaml")).unwrap_err().to_string();
+        assert!(e.contains("p.yaml:6:") && e.contains("cannot read"), "{e}");
     }
 }

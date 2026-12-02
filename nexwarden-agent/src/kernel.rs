@@ -35,7 +35,14 @@ const TRACEPOINTS: &[(&str, &str, &str, bool)] = &[
     ("nw_inet_state", "sock", "inet_sock_set_state", true),
     ("nw_socket", "syscalls", "sys_enter_socket", false), // AF_PACKET only; optional
 ];
-const SOCK_ADDR: &[&str] = &["nw_connect4", "nw_connect6", "nw_sendmsg4", "nw_sendmsg6"];
+const SOCK_ADDR: &[&str] = &[
+    "nw_connect4",
+    "nw_connect6",
+    "nw_sendmsg4",
+    "nw_sendmsg6",
+    "nw_recvmsg4",
+    "nw_recvmsg6",
+];
 const PINNED_MAPS: &[&str] = &[maps::IDENTITY, maps::POLICY_0, maps::POLICY_1, maps::MODE];
 // bpf_link_create (5.7+) rejects non-zero flags for cgroups; cgroup links always
 // coexist with other programs, so "Single" here does not exclude anyone.

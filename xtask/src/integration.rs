@@ -12,6 +12,10 @@
 //! 2. Enforcement: a classified Python process (identity 4242) is denied without a
 //!    rule, allowed by a matching /24 rule, denied by a non-matching rule, and
 //!    allowed-but-flagged in audit mode.
+//! 3. Learn -> generate -> enforce with the CLI.
+//! 4. `dns:` rules: an answer a process reads (kernel recvmsg hook + sniffer)
+//!    opens the name's addresses for that process's identity only; with
+//!    `dns.resolve` the agent's own resolution opens them for every selected one.
 //!
 //! Events carry host (initial PID namespace) tgids, and the test may itself run in a
 //! child PID namespace (containers, WSL2). So it never trusts its own view of PIDs:
@@ -41,10 +45,65 @@ const T: Duration = Duration::from_secs(15);
 const DIR: &str = "/tmp/nexwarden-it";
 
 fn config_toml(mode: &str) -> String {
+    config_toml_dns(mode, true)
+}
+
+fn config_toml_dns(mode: &str, resolve: bool) -> String {
     format!(
         "[agent]\nmode = \"{mode}\"\nstate_dir = \"{DIR}/state\"\npin_dir = \"{PIN_DIR}\"\n\
-         [sink]\nstdout_events = true\n[policy]\npath = \"{DIR}/policy.yaml\"\n[api]\nsocket = \"{DIR}/api.sock\"\n"
+         [sink]\nstdout_events = true\n[policy]\npath = \"{DIR}/policy.yaml\"\n[api]\nsocket = \"{DIR}/api.sock\"\n\
+         [dns]\nresolve = {resolve}\n"
     )
+}
+
+/// Writes the config and sends SIGHUP.
+fn reload(agent_pid: u32, toml: &str) -> anyhow::Result<()> {
+    std::fs::write(format!("{DIR}/config.toml"), toml)?;
+    ensure!(
+        Command::new("kill")
+            .args(["-HUP", &agent_pid.to_string()])
+            .status()?
+            .success(),
+        "SIGHUP failed"
+    );
+    Ok(())
+}
+
+/// Runs the CLI against the agent: (exit code, stdout + stderr).
+fn nexwarden(cli: &Path, args: &[&str]) -> anyhow::Result<(i32, String)> {
+    let o = Command::new(cli)
+        .arg("--socket")
+        .arg(format!("{DIR}/api.sock"))
+        .args(args)
+        .output()
+        .context("running nexwarden")?;
+    Ok((
+        o.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    ))
+}
+
+/// Polls `nexwarden status` until `pred` holds.
+fn status(cli: &Path, pred: &dyn Fn(&Value) -> bool) -> anyhow::Result<Value> {
+    let deadline = Instant::now() + T;
+    loop {
+        let (rc, out) = nexwarden(cli, &["status"])?;
+        if rc == 0
+            && let Ok(v) = serde_json::from_str::<Value>(&out)
+            && pred(&v)
+        {
+            return Ok(v);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "agent status never matched: {out}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }
 
 /// Kills the child on drop so a failed assertion never leaves anything running.
@@ -96,6 +155,7 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     me.attribution()?;
     me.enforcement()?;
     me.learn_generate_enforce(agent.0.id(), cli)?;
+    me.dns_rules(agent.0.id(), cli)?;
     drop(agent);
     ensure!(
         !Path::new(PIN_DIR).join(maps::POLICY_0).exists(),
@@ -341,50 +401,9 @@ impl Events {
     /// normal traffic still passes and a new destination from the same binary gets
     /// EPERM.
     fn learn_generate_enforce(&self, agent_pid: u32, cli: &Path) -> anyhow::Result<()> {
-        let reload = |mode: &str| -> anyhow::Result<()> {
-            std::fs::write(format!("{DIR}/config.toml"), config_toml(mode))?;
-            ensure!(
-                Command::new("kill")
-                    .args(["-HUP", &agent_pid.to_string()])
-                    .status()?
-                    .success(),
-                "SIGHUP failed"
-            );
-            Ok(())
-        };
-        let nexwarden = |args: &[&str]| -> anyhow::Result<(i32, String)> {
-            let o = Command::new(cli)
-                .arg("--socket")
-                .arg(format!("{DIR}/api.sock"))
-                .args(args)
-                .output()
-                .context("running nexwarden")?;
-            Ok((
-                o.status.code().unwrap_or(-1),
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-            ))
-        };
-        let status = |pred: &dyn Fn(&Value) -> bool| -> anyhow::Result<Value> {
-            let deadline = Instant::now() + T;
-            loop {
-                let (rc, out) = nexwarden(&["status"])?;
-                if rc == 0
-                    && let Ok(v) = serde_json::from_str::<Value>(&out)
-                    && pred(&v)
-                {
-                    return Ok(v);
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "agent status never matched: {out}"
-                );
-                std::thread::sleep(Duration::from_millis(300));
-            }
-        };
+        let reload = |mode: &str| reload(agent_pid, &config_toml(mode));
+        let nexwarden = |args: &[&str]| nexwarden(cli, args);
+        let status = |pred: &dyn Fn(&Value) -> bool| status(cli, pred);
 
         reload("learn")?;
         status(&|v| v["mode"] == "learn")?;
@@ -482,6 +501,86 @@ impl Events {
         let _ = reload("audit");
         result
     }
+
+    /// `dns:` rules end to end, in enforce mode with `defaultAction: allow` (only
+    /// Python processes are covered). Needs working DNS and internet in the guest.
+    fn dns_rules(&self, agent_pid: u32, cli: &Path) -> anyhow::Result<()> {
+        std::fs::write(
+            format!("{DIR}/policy.yaml"),
+            "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: { name: it-dns }\ndefaultAction: allow\nrules:\n  - name: probe\n    selector: { exe: \"/usr/bin/python3*\" }\n    network:\n      - { protocol: udp, cidr: 0.0.0.0/0, ports: [53] }\n      - { protocol: tcp, dns: dns.google, ports: [443] }\n      - { protocol: tcp, dns: one.one.one.one, ports: [443] }\n",
+        )?;
+        let result = (|| -> anyhow::Result<()> {
+            reload(agent_pid, &config_toml_dns("enforce", false))?;
+            status(cli, &|v| {
+                v["mode"] == "enforce" && v["policy"]["name"] == "it-dns"
+            })?;
+            let mut root = Probe::start(self)?;
+            let mut nobody = Probe::start_as(self, Some(65534))?;
+            for (who, p) in [("root", &mut root), ("nobody", &mut nobody)] {
+                let rc = p.send("tcp", "8.8.8.8", 443)?;
+                ensure!(
+                    rc == EPERM,
+                    "{who}: 8.8.8.8:443 before any answer returned {rc}, want EPERM"
+                );
+            }
+            println!("ok  dns rule, nothing learned yet: 8.8.8.8:443 -> EPERM for both probes");
+
+            let addrs = root.resolve("dns.google")?;
+            ensure!(
+                addrs.split(',').any(|a| a == "8.8.8.8"),
+                "dns.google resolved to {addrs}"
+            );
+            let ev = self
+                .wait_for(T, |v| {
+                    v["event"] == "connect"
+                        && v["tgid"] == root.tgid
+                        && (v["hook"] == "recvmsg4" || v["hook"] == "recvmsg6")
+                })
+                .context("no recvmsg event for the probe's DNS answer")?;
+            println!(
+                "ok  probe (root) resolved dns.google -> {addrs}; kernel saw it read the answer from {} at {}",
+                ev["remote"], ev["local"]
+            );
+            status(cli, &|v| {
+                v["policy"]["dns_learned"].as_u64().unwrap_or(0) > 0
+            })?;
+            let rc = root.send("tcp", "8.8.8.8", 443)?;
+            ensure!(
+                rc == "0",
+                "root: 8.8.8.8:443 after its own answer returned {rc}"
+            );
+            let rc = nobody.send("tcp", "8.8.8.8", 443)?;
+            ensure!(
+                rc == EPERM,
+                "nobody: 8.8.8.8:443 learned by another identity returned {rc}, want EPERM"
+            );
+            println!(
+                "ok  learned answer is scoped: root -> 0, nobody (same rule, other identity) -> EPERM"
+            );
+
+            reload(agent_pid, &config_toml_dns("enforce", true))?;
+            // The agent resolves the names one by one, each followed by a rebuild.
+            let deadline = Instant::now() + T;
+            loop {
+                let rc = nobody.send("tcp", "1.0.0.1", 443)?;
+                if rc == "0" {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "nobody: 1.0.0.1:443 (one.one.one.one, agent-resolved) returned {rc}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            println!(
+                "ok  dns.resolve = true: one.one.one.one resolved by the agent -> 1.0.0.1:443 allowed for nobody"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(format!("{DIR}/policy.yaml"));
+        let _ = reload(agent_pid, &config_toml("audit"));
+        result
+    }
 }
 
 fn open<T>(name: &str, f: impl FnOnce(Map) -> Result<T, aya::maps::MapError>) -> anyhow::Result<T> {
@@ -492,7 +591,8 @@ fn open<T>(name: &str, f: impl FnOnce(Map) -> Result<T, aya::maps::MapError>) ->
 
 /// A Python process that, per stdin line `tcp|udp HOST PORT`, makes one TCP
 /// connect or one unconnected UDP sendto and prints the errno (0 = ok, 1 = EPERM
-/// from our hook). It never execs, so its identity stays the same throughout.
+/// from our hook); `resolve NAME` prints the IPv4 addresses getaddrinfo returns.
+/// It never execs, so its identity stays the same throughout.
 struct Probe {
     _child: Guard,
     tgid: u64,
@@ -502,8 +602,25 @@ struct Probe {
 
 impl Probe {
     fn start(events: &Events) -> anyhow::Result<Self> {
-        let code = "import socket,sys\nprint('ready',flush=True)\nfor line in sys.stdin:\n    p,h,port=line.split()\n    try:\n        if p=='tcp':\n            s=socket.socket(); s.settimeout(5); rc=s.connect_ex((h,int(port))); s.close()\n        else:\n            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'x',(h,int(port))); rc=0; s.close()\n    except OSError as e:\n        rc=e.errno\n    print(rc,flush=True)\n";
-        let mut cmd = Command::new("python3");
+        Self::start_as(events, None)
+    }
+
+    /// As [`start`](Self::start), as uid (and gid) `uid`: a different identity, same binary.
+    fn start_as(events: &Events, uid: Option<u32>) -> anyhow::Result<Self> {
+        let code = "import socket,sys\nprint('ready',flush=True)\nfor line in sys.stdin:\n    w=line.split(); p,h=w[0],w[1]\n    if p=='resolve':\n        try: print(','.join(sorted({a[4][0] for a in socket.getaddrinfo(h,443,socket.AF_INET,socket.SOCK_STREAM)})),flush=True)\n        except OSError as e: print('error',e,flush=True)\n        continue\n    port=w[2]\n    try:\n        if p=='tcp':\n            s=socket.socket(); s.settimeout(5); rc=s.connect_ex((h,int(port))); s.close()\n        else:\n            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'x',(h,int(port))); rc=0; s.close()\n    except OSError as e:\n        rc=e.errno\n    print(rc,flush=True)\n";
+        let mut cmd = match uid {
+            None => Command::new("python3"),
+            Some(u) => {
+                let mut c = Command::new("setpriv");
+                c.args([
+                    &format!("--reuid={u}"),
+                    &format!("--regid={u}"),
+                    "--clear-groups",
+                    "python3",
+                ]);
+                c
+            }
+        };
         cmd.args(["-u", "-c", code])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -532,6 +649,11 @@ impl Probe {
 
     fn send(&mut self, proto: &str, host: &str, port: u16) -> anyhow::Result<String> {
         writeln!(self.stdin, "{proto} {host} {port}")?;
+        self.line()
+    }
+
+    fn resolve(&mut self, name: &str) -> anyhow::Result<String> {
+        writeln!(self.stdin, "resolve {name}")?;
         self.line()
     }
 }

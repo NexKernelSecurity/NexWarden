@@ -53,12 +53,16 @@ const NAMES: &[(&str, &[&str])] = &[
     ("gone.test", &[]),
 ];
 
-fn resolve(n: &str) -> Vec<Cidr> {
+/// Answers depend on the identity, as they do in the agent: /opt/b only learned
+/// the first address of each name.
+fn resolve(n: &str, id: &ProcessIdentity) -> Vec<Cidr> {
+    let take = if id.exe == "/opt/b" { 1 } else { usize::MAX };
     NAMES
         .iter()
         .find(|(k, _)| *k == n)
         .map(|(_, v)| {
             v.iter()
+                .take(take)
                 .map(|h| Cidr::host(addr16(h.parse().unwrap())))
                 .collect()
         })
@@ -477,7 +481,7 @@ fn generated_policy_is_valid_and_allows_what_it_learned() {
         addr: addr16("10.20.1.10".parse().unwrap()),
     };
     assert_eq!(
-        evaluate(&policy, &gw.identity, &f, &|n| obs.addrs_of(n)),
+        evaluate(&policy, &gw.identity, &f, &|n, _| obs.addrs_of(n)),
         Outcome::Deny
     );
 }

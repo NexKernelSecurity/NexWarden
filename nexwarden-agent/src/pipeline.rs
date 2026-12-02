@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexwarden_common::{ConnectEvent, direction, family, flags, verdict};
+use nexwarden_common::{ConnectEvent, direction, family, flags, hook, verdict};
 use serde_json::{Value, json};
 
 use crate::{
@@ -103,6 +103,7 @@ pub struct Pipeline<M: KernelMaps> {
     commits: u64,
     engine: Engine,
     dns_rx: Option<Receiver<dns::Update>>,
+    dns_pair: dns::Pairing,
     /// During the startup scan: publish IDENTITY only after one policy install.
     deferred: Option<Vec<u32>>,
     install_pending: bool,
@@ -124,6 +125,7 @@ impl<M: KernelMaps> Pipeline<M> {
             classifier: Classifier::new(entries, None),
             engine,
             dns_rx: None,
+            dns_pair: dns::Pairing::default(),
             deferred: None,
             install_pending: false,
             procs: BoundedMap::new(entries),
@@ -171,20 +173,45 @@ impl<M: KernelMaps> Pipeline<M> {
     fn drain_dns(&mut self) {
         let Some(rx) = &self.dns_rx else { return };
         let now_ms = self.clock.unix_ms(events::monotonic_ns());
-        let answers: Vec<dns::Answer> = rx
-            .try_iter()
-            .take(4096)
-            .map(|u| match u {
-                dns::Update::Resolved(a) | dns::Update::Observed(a) => a,
-            })
-            .collect();
-        for a in &answers {
-            self.engine.dns(a, now_ms);
-            for addr in &a.addrs {
-                self.store.add_name(*addr, &a.name, now_ms);
+        let updates: Vec<dns::Update> = rx.try_iter().take(4096).collect();
+        for u in updates {
+            let (a, who) = match u {
+                dns::Update::Resolved(a) => (Some(a), None),
+                dns::Update::Observed {
+                    answer,
+                    server,
+                    port,
+                } => {
+                    for addr in &answer.addrs {
+                        self.store.add_name(*addr, &answer.name, now_ms);
+                    }
+                    // Only answers a known process read extend the policy (for it).
+                    match self.dns_pair.answer(now_ms, server, port, answer) {
+                        Some((a, id)) => (Some(a), Some(id)),
+                        None => (None, None),
+                    }
+                }
+            };
+            if let Some(a) = a {
+                self.engine.dns(&a, who, now_ms);
             }
         }
         self.engine.tick(&mut self.maps, now_ms);
+    }
+
+    /// A process read a DNS answer (kernel `recvmsg` hook): pair it with the
+    /// sniffed answer so its addresses count for that process's identity.
+    fn dns_read(&mut self, c: &ConnectEvent, entry: Option<&Entry>) {
+        let Some(e) = entry.filter(|e| !e.class.partial && !e.class.inferred) else {
+            return;
+        };
+        let now_ms = self.clock.unix_ms(events::monotonic_ns());
+        if let Some((a, id)) = self
+            .dns_pair
+            .read(now_ms, c.remote_addr, c.local_port, e.class.id)
+        {
+            self.engine.dns(&a, Some(id), now_ms);
+        }
     }
 
     /// Enrich + Classify for one process, cached until it exits.
@@ -256,6 +283,9 @@ impl<M: KernelMaps> Pipeline<M> {
                     });
                     self.process(tgid, &snap, false)
                 });
+                if matches!(c.hook, hook::RECVMSG4 | hook::RECVMSG6) {
+                    self.dns_read(c, entry.as_deref());
+                }
                 self.evaluate(c, entry.as_deref());
                 self.wants_output()
                     .then(|| self.connect_json(c, entry.as_deref()))
@@ -333,7 +363,9 @@ impl<M: KernelMaps> Pipeline<M> {
 
     fn connect_json(&self, c: &ConnectEvent, e: Option<&Entry>) -> Value {
         let r = e.map(|e| &e.record);
-        let has_peer = c.direction != direction::NONE;
+        // recvmsg events have no direction but do have a peer: the DNS server.
+        let has_peer =
+            c.direction != direction::NONE || matches!(c.hook, hook::RECVMSG4 | hook::RECVMSG6);
         let mut v = json!({
             "event": "connect", "time": self.clock.format(c.hdr.ts_ns), "hook": events::hook_name(c.hook),
             "tgid": c.hdr.tgid, "ppid": r.map(|r| r.ppid).filter(|&p| p != 0), "comm": events::comm(&c.comm),
