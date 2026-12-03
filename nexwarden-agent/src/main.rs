@@ -294,7 +294,7 @@ async fn run(
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
-            features: ops::features(kv, &cfg.enrich.host_root, trusted, sniffing),
+            features: ops::features(&cfg.enrich.host_root, trusted, sniffing),
             programs,
         },
         group: api_group,

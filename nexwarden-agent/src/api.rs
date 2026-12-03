@@ -805,8 +805,19 @@ impl Agent for Service {
                 .versions
                 .add(&r.yaml, meta)
                 .map_err(|e| format!("{e:#}"))?;
-            let generation = self.switch(Some(meta.version), prev).await?;
-            Ok((meta, generation))
+            match self.switch(Some(meta.version), prev).await {
+                Ok(generation) => Ok((meta, generation)),
+                Err(e) => {
+                    // Never installed: not a version anyone should roll back to.
+                    if let Err(e2) = self.0.versions.remove(meta.version) {
+                        error!("removing the failed policy version failed: {e2:#}");
+                    }
+                    Err(format!(
+                        "not installed, version {} still in use: {e}",
+                        prev.map_or("none".into(), |v| v.to_string())
+                    ))
+                }
+            }
         }
         .await;
         let (meta, generation) = self.done(who, "ApplyPolicy", args, result, |(m, g)| {
@@ -835,7 +846,9 @@ impl Agent for Service {
                 .versions
                 .rollback_target(to)
                 .map_err(|e| format!("{e:#}"))?;
-            let generation = self.switch(Some(target), Some(from)).await?;
+            let generation = self.switch(Some(target), Some(from)).await.map_err(|e| {
+                format!("version {target} not installed, version {from} still in use: {e}")
+            })?;
             Ok((from, target, generation))
         }
         .await;
@@ -925,18 +938,29 @@ mod tests {
         let (cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
         std::mem::forget(cfg_tx);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Command>(4);
+        let versions = Arc::new(Versions::open(d).unwrap());
+        // A fake pipeline: installs whatever is current, except a policy containing
+        // "fail-install" (as the compiler rejects one that is too big).
+        let v = Arc::clone(&versions);
         std::thread::spawn(move || {
             let mut n = 0;
             for Command::ReloadPolicy(reply) in cmd_rx {
-                n += 1;
-                let _ = reply.send(Ok(n));
+                let text = v
+                    .current_path()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                let _ = reply.send(if text.contains("fail-install") {
+                    Err("rule \"r\": a port list expands to 65535 ports (max 4096)".into())
+                } else {
+                    n += 1;
+                    Ok(n)
+                });
             }
         });
         let (reload, _r) = mpsc::channel(1);
         std::mem::forget(_r);
         // SAFETY: geteuid/getegid have no preconditions.
         let me = unsafe { libc::geteuid() };
-        let versions = Arc::new(Versions::open(d).unwrap());
         let audit = Arc::new(Audit::new(d));
         let shared = Shared {
             store: store.reader(),
@@ -1029,6 +1053,77 @@ mod tests {
             ("RollbackPolicy", "ok"),
         ];
         assert_eq!(calls, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_keeps_the_previous_version() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut c, versions, audit) = server(d.path(), true).await;
+        let apply = |yaml: &str| pb::ApplyPolicyRequest {
+            yaml: yaml.into(),
+            source: "p.yaml".into(),
+            dry_run: false,
+        };
+        c.apply_policy(apply(P1)).await.unwrap();
+        let e = c
+            .apply_policy(apply(&P1.replace("p1", "fail-install")))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Aborted);
+        assert!(
+            e.message().contains("version 1 still in use") && e.message().contains("max 4096"),
+            "{}",
+            e.message()
+        );
+        assert_eq!(versions.current(), Some(1));
+        let listed: Vec<u64> = versions.list().iter().map(|m| m.version).collect();
+        assert_eq!(listed, [1], "the failed version is not kept");
+        // The installed policy is still version 1: the next apply works and is 2.
+        let ok = c
+            .apply_policy(apply(&P1.replace("p1", "p2")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ok.version.unwrap().version, 2);
+        // A version that no longer installs (e.g. it grew too big for the identities
+        // seen since): rollback to it fails and version 2 stays.
+        std::fs::write(
+            d.path().join("policies/1.yaml"),
+            P1.replace("p1", "fail-install"),
+        )
+        .unwrap();
+        let e = c
+            .rollback_policy(pb::RollbackPolicyRequest { to_version: 1 })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Aborted);
+        assert!(
+            e.message().contains("version 2 still in use"),
+            "{}",
+            e.message()
+        );
+        assert_eq!(versions.current(), Some(2));
+        let results: Vec<String> = std::fs::read_to_string(audit.path())
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                format!(
+                    "{}={}",
+                    v["call"].as_str().unwrap(),
+                    v["result"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                "ApplyPolicy=ok",
+                "ApplyPolicy=error",
+                "ApplyPolicy=ok",
+                "RollbackPolicy=error"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,26 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"--json\", \"policy\", \"diff\", p]).await.replace(p, \"policy.yaml\")"
+---
+exit: 6
+{
+  "allowed": 5,
+  "audit_only": [],
+  "blocked_connections": 7,
+  "file": "policy.yaml",
+  "policy": "plant-a",
+  "unknown_identity": 0,
+  "would_block": [
+    {
+      "count": 7,
+      "direction": "outbound",
+      "exe": "/usr/bin/curl",
+      "last_ms": 1796000005000,
+      "name": "example.com",
+      "peer": "93.184.216.34/32",
+      "port": 443,
+      "protocol": "tcp",
+      "user": "root"
+    }
+  ]
+}

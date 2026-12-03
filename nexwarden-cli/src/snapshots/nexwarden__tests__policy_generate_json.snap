@@ -1,0 +1,63 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"--json\", \"policy\", \"generate\", \"--name\", \"plant-a\"]).await"
+---
+exit: 0
+{
+  "apiVersion": "nexwarden/v1",
+  "kind": "Policy",
+  "metadata": {
+    "name": "plant-a",
+    "description": "Learned from observed traffic",
+    "author": "nexwarden policy generate",
+    "created": "2026-11-30"
+  },
+  "defaultAction": "deny",
+  "rules": [
+    {
+      "name": "collector-historian-scada",
+      "selector": {
+        "exe": "/opt/historian/bin/collector",
+        "unit": "historian.service",
+        "user": "scada"
+      },
+      "action": "allow",
+      "network": [
+        {
+          "direction": "outbound",
+          "protocol": "tcp",
+          "dns": "hist.plant.local",
+          "ports": [
+            5432
+          ]
+        },
+        {
+          "direction": "outbound",
+          "protocol": "tcp",
+          "cidr": "10.20.0.0/24",
+          "ports": [
+            502
+          ]
+        }
+      ]
+    },
+    {
+      "name": "curl",
+      "selector": {
+        "exe": "/usr/bin/curl",
+        "user": "root"
+      },
+      "action": "allow",
+      "network": [
+        {
+          "direction": "outbound",
+          "protocol": "tcp",
+          "dns": "example.com",
+          "ports": [
+            443
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -233,7 +233,7 @@ impl Agent for Mock {
         _: Request<pb::ExportRequest>,
     ) -> Result<Response<pb::ExportResponse>, Status> {
         Ok(Response::new(pb::ExportResponse {
-            observed_json: serde_json::to_string(&Observed::default()).unwrap_or_default(),
+            observed_json: serde_json::to_string(&observed()).unwrap_or_default(),
         }))
     }
 
@@ -302,6 +302,78 @@ impl Agent for Mock {
     }
 }
 
+/// What the mock agent observed: the historian talks Modbus to four PLCs and to
+/// its database by name; curl went to example.com.
+fn observed() -> Observed {
+    use nexwarden_policy::{
+        ProcessIdentity,
+        net::{Cidr, Direction, addr16},
+        observed::{ObservedFlow, ObservedIdentity, ObservedName},
+    };
+    let ident = |exe: &str, unit: Option<&str>, user: &str| ProcessIdentity {
+        exe: exe.into(),
+        sha256: Some("ab".repeat(32)),
+        unit: unit.map(Into::into),
+        container_image: None,
+        user: Some(user.into()),
+    };
+    let collector = ident(
+        "/opt/historian/bin/collector",
+        Some("historian.service"),
+        "scada",
+    );
+    let curl = ident("/usr/bin/curl", None, "root");
+    let host = |s: &str| Cidr::host(addr16(s.parse().unwrap()));
+    let flow = |id: u64, peer: &str, port: u16, count: u64| ObservedFlow {
+        identity: id,
+        direction: Direction::Outbound,
+        protocol: 6,
+        peer: host(peer),
+        port,
+        count,
+        first_ms: T0,
+        last_ms: T0 + 5_000,
+    };
+    let (c, u) = (collector.id(), curl.id());
+    Observed {
+        now_ms: T0 + 10_000,
+        identities: vec![
+            ObservedIdentity {
+                id: c,
+                identity: collector,
+                partial: false,
+                first_seen_ms: T0,
+            },
+            ObservedIdentity {
+                id: u,
+                identity: curl,
+                partial: false,
+                first_seen_ms: T0,
+            },
+        ],
+        flows: vec![
+            flow(c, "10.20.0.7", 502, 300),
+            flow(c, "10.20.0.8", 502, 300),
+            flow(c, "10.20.0.9", 502, 300),
+            flow(c, "10.20.0.10", 502, 300),
+            flow(c, "10.0.0.53", 5432, 4),
+            flow(u, "93.184.216.34", 443, 7),
+        ],
+        names: vec![
+            ObservedName {
+                addr: addr16("10.0.0.53".parse().unwrap()),
+                name: "hist.plant.local".into(),
+                last_ms: T0,
+            },
+            ObservedName {
+                addr: addr16("93.184.216.34".parse().unwrap()),
+                name: "example.com".into(),
+                last_ms: T0,
+            },
+        ],
+    }
+}
+
 async fn mock(dir: &Path, deny: bool) -> std::path::PathBuf {
     let sock = dir.join("api.sock");
     let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -318,10 +390,12 @@ async fn cli(sock: &Path, args: &[&str]) -> String {
     let mut argv = vec!["nexwarden", "--socket", sock.to_str().unwrap()];
     argv.extend_from_slice(args);
     let mut out = Vec::new();
-    let code = match run(Cli::try_parse_from(argv).unwrap(), &mut out, false).await {
+    let parsed = Cli::try_parse_from(argv).unwrap();
+    let format = format_of(&parsed);
+    let code = match run(parsed, &mut out, false).await {
         Ok(c) => c,
         Err(f) => {
-            out.extend_from_slice(format!("error: {}\n", f.msg).as_bytes());
+            out.extend_from_slice(render_error(format, &f).as_bytes());
             f.code
         }
     };
@@ -359,6 +433,37 @@ async fn read_only_commands() {
         cli(&s, &["--json", "events", "--verdict", "deny"]).await
     );
     insta::assert_snapshot!("policy_list", cli(&s, &["policy", "list"]).await);
+    insta::assert_snapshot!(
+        "events_follow",
+        cli(&s, &["events", "--follow", "--process", "collector"]).await
+    );
+    insta::assert_snapshot!(
+        "events_follow_yaml",
+        cli(&s, &["--yaml", "events", "--follow", "--verdict", "deny"]).await
+    );
+    insta::assert_snapshot!(
+        "policy_generate",
+        cli(&s, &["policy", "generate", "--name", "plant-a"]).await
+    );
+    insta::assert_snapshot!(
+        "policy_generate_json",
+        cli(&s, &["--json", "policy", "generate", "--name", "plant-a"]).await
+    );
+    // The diff replays observed flows: the historian's are allowed, curl is not covered (deny).
+    let p = files(d.path());
+    let p = p.to_str().unwrap();
+    insta::assert_snapshot!(
+        "policy_diff",
+        cli(&s, &["policy", "diff", p])
+            .await
+            .replace(p, "policy.yaml")
+    );
+    insta::assert_snapshot!(
+        "policy_diff_json",
+        cli(&s, &["--json", "policy", "diff", p])
+            .await
+            .replace(p, "policy.yaml")
+    );
 }
 
 #[tokio::test]
@@ -387,6 +492,12 @@ async fn failures_have_their_exit_codes() {
     insta::assert_snapshot!("denied_rollback", cli(&s, &["policy", "rollback"]).await);
     let none = Path::new("/nonexistent/nexwarden/api.sock");
     insta::assert_snapshot!("unreachable", cli(none, &["status"]).await);
+    // With --json / --yaml, errors are objects too.
+    insta::assert_snapshot!(
+        "denied_rollback_json",
+        cli(&s, &["--json", "policy", "rollback"]).await
+    );
+    insta::assert_snapshot!("unreachable_yaml", cli(none, &["--yaml", "status"]).await);
     std::fs::write(d.path().join("bad.yaml"), "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: { name: x }\ndefaultAction: deny\nrules:\n  - name: a\n    selector: { exe: curl }\n").unwrap();
     let bad = d.path().join("bad.yaml");
     let out = cli(none, &["policy", "validate", bad.to_str().unwrap()])
@@ -422,6 +533,30 @@ fn applied_policies_are_flattened_without_losing_rules() {
     let flat = flatten(&p).unwrap();
     assert!(!flat.contains("include"));
     assert_eq!(nexwarden_policy::from_str(&flat, "flat").unwrap(), p);
+}
+
+#[tokio::test]
+async fn doctor_agent_row() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mock(d.path(), false).await;
+    let checks = [
+        agent_check(&s).await,
+        agent_check(Path::new("/nonexistent/nexwarden/api.sock")).await,
+    ];
+    let mut buf = Vec::new();
+    let code = print_doctor(
+        &mut Out {
+            w: &mut buf,
+            format: Format::Human,
+            color: false,
+        },
+        &checks,
+    )
+    .unwrap();
+    insta::assert_snapshot!(
+        "doctor_agent",
+        format!("exit: {code}\n{}", String::from_utf8(buf).unwrap())
+    );
 }
 
 #[test]

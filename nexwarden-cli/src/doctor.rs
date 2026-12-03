@@ -100,7 +100,139 @@ const NEEDED_CAPS: [(u32, &str); 5] = [
 /// Optional ones: (bit, name).
 const OPTIONAL_CAPS: [(u32, &str); 2] = [(13, "CAP_NET_RAW"), (0, "CAP_CHOWN")];
 
+/// What the agent keeps after attaching (docs/PRIVILEGES.md): (bit, name).
+const RUNTIME_CAPS: [(u32, &str); 3] = [
+    (39, "CAP_BPF"),
+    (19, "CAP_SYS_PTRACE"),
+    (2, "CAP_DAC_READ_SEARCH"),
+];
+
+/// Unit files, in systemd's precedence order.
+const UNIT_PATHS: [&str; 3] = [
+    "/etc/systemd/system/nexwardend.service",
+    "/usr/lib/systemd/system/nexwardend.service",
+    "/lib/systemd/system/nexwardend.service",
+];
+
 const MIB: u64 = 1024 * 1024;
+
+/// A capability mask from a `/proc/<pid>/status` field.
+fn cap_field(status: &str, field: &str) -> u64 {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(field))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+        .unwrap_or(0)
+}
+
+fn lacking(mask: u64, caps: &[(u32, &'static str)]) -> Vec<&'static str> {
+    caps.iter()
+        .filter(|(bit, _)| mask & (1 << bit) == 0)
+        .map(|(_, n)| *n)
+        .collect()
+}
+
+/// The running agent's capabilities (effective: what it uses now; bounding: what
+/// a restart can get), or, if it is not running, the unit file's bounding set.
+fn agent_capabilities(root: &Path) -> Check {
+    let name = "agent_capabilities";
+    let proc_dir = root.join("proc");
+    let agent = std::fs::read_dir(&proc_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .find(|e| {
+            std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "nexwardend")
+        });
+    if let Some(e) = agent {
+        let pid = e.file_name().to_string_lossy().into_owned();
+        let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+        let eff = lacking(cap_field(&status, "CapEff:"), &RUNTIME_CAPS);
+        let bnd = lacking(cap_field(&status, "CapBnd:"), &NEEDED_CAPS);
+        return if !eff.is_empty() {
+            check(
+                name,
+                Level::Fail,
+                format!("nexwardend (pid {pid}) runs without {}", eff.join(", ")),
+                "start it with packaging/nexwardend.service, as root",
+            )
+        } else if !bnd.is_empty() {
+            check(
+                name,
+                Level::Fail,
+                format!(
+                    "nexwardend (pid {pid}) works now, but a restart would fail: its bounding set lacks {}",
+                    bnd.join(", ")
+                ),
+                "use CapabilityBoundingSet from packaging/nexwardend.service, then `systemctl daemon-reload`",
+            )
+        } else {
+            check(
+                name,
+                Level::Ok,
+                format!(
+                    "nexwardend (pid {pid}) has its runtime capabilities, and a restart can get the start-up ones"
+                ),
+                "",
+            )
+        };
+    }
+    let Some((path, unit)) = UNIT_PATHS.iter().find_map(|p| {
+        Some((
+            *p,
+            std::fs::read_to_string(root.join(p.trim_start_matches('/'))).ok()?,
+        ))
+    }) else {
+        return check(
+            name,
+            Level::Warn,
+            "nexwardend is not running and no nexwardend.service is installed",
+            "install packaging/nexwardend.service to /etc/systemd/system",
+        );
+    };
+    let mut allowed: Option<Vec<String>> = None;
+    for line in unit
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("CapabilityBoundingSet="))
+    {
+        allowed
+            .get_or_insert_with(Vec::new)
+            .extend(line.split_whitespace().map(str::to_owned));
+    }
+    let missing: Vec<&str> = match &allowed {
+        None => Vec::new(), // no restriction
+        Some(a) if a.first().is_some_and(|f| f.starts_with('~')) => NEEDED_CAPS
+            .iter()
+            .map(|(_, n)| *n)
+            .filter(|n| a.iter().any(|x| x.trim_start_matches('~') == *n))
+            .collect(),
+        Some(a) => NEEDED_CAPS
+            .iter()
+            .map(|(_, n)| *n)
+            .filter(|n| !a.iter().any(|x| x == n))
+            .collect(),
+    };
+    if missing.is_empty() {
+        check(
+            name,
+            Level::Ok,
+            format!("not running; {path} allows the needed capabilities"),
+            "",
+        )
+    } else {
+        check(
+            name,
+            Level::Fail,
+            format!("not running; {path} withholds {}", missing.join(", ")),
+            "use CapabilityBoundingSet from packaging/nexwardend.service, then `systemctl daemon-reload`",
+        )
+    }
+}
 
 /// Runs every check. `root` is the host root, `state_dir` the agent's state dir.
 pub fn run(root: &Path, state_dir: &Path, sys: &dyn Sys) -> Vec<Check> {
@@ -191,6 +323,8 @@ pub fn run(root: &Path, state_dir: &Path, sys: &dyn Sys) -> Vec<Check> {
             check("capabilities", Level::Ok, "all needed capabilities are available", "")
         }
     });
+
+    out.push(agent_capabilities(root));
 
     out.push(match sys.clock_synced() {
         Some(true) => check("clock", Level::Ok, "system clock synchronised", ""),
@@ -289,7 +423,17 @@ pub mod tests {
                 "proc/self/status",
                 "Name:\tnexwarden\nCapBnd:\t000001ffffffffff\n",
             );
+            // A running agent after dropping capabilities, from the shipped unit.
+            w("proc/4242/comm", "nexwardend\n");
+            w(
+                "proc/4242/status",
+                "Name:\tnexwardend\nCapEff:\t0000008000080004\nCapBnd:\t000000c000083005\n",
+            );
         } else {
+            w(
+                "etc/systemd/system/nexwardend.service",
+                "[Service]\nCapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN\n",
+            );
             w("proc/sys/kernel/osrelease", "5.10.0-28-amd64\n");
             w("sys/kernel/security/lsm", "lockdown,capability,yama");
             w(
@@ -327,7 +471,14 @@ pub mod tests {
             },
         );
         let level = |n: &str| r.iter().find(|c| c.name == n).unwrap().level;
-        for n in ["kernel", "btf", "cgroup_v2", "capabilities", "disk"] {
+        for n in [
+            "kernel",
+            "btf",
+            "cgroup_v2",
+            "capabilities",
+            "agent_capabilities",
+            "disk",
+        ] {
             assert_eq!(level(n), Level::Fail, "{n}");
         }
         assert_eq!(
@@ -335,5 +486,58 @@ pub mod tests {
             (Level::Warn, Level::Warn)
         );
         assert!(r.iter().all(|c| c.level == Level::Ok || !c.fix.is_empty()));
+    }
+
+    #[test]
+    fn agent_capability_cases() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let p = d.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        assert_eq!(
+            agent_capabilities(d.path()).level,
+            Level::Warn,
+            "nothing installed"
+        );
+        w(
+            "lib/systemd/system/nexwardend.service",
+            "[Service]\nUser=root\n",
+        );
+        assert_eq!(
+            agent_capabilities(d.path()).level,
+            Level::Ok,
+            "no bounding set: unrestricted"
+        );
+        w(
+            "etc/systemd/system/nexwardend.service",
+            "CapabilityBoundingSet=~CAP_SYS_PTRACE\n",
+        );
+        let c = agent_capabilities(d.path());
+        assert!(
+            c.level == Level::Fail && c.detail.contains("CAP_SYS_PTRACE"),
+            "{c:?}"
+        );
+        // Running, but the bounding set no longer allows a restart.
+        w("proc/77/comm", "nexwardend\n");
+        w(
+            "proc/77/status",
+            "CapEff:\t0000008000080004\nCapBnd:\t0000008000080004\n",
+        );
+        let c = agent_capabilities(d.path());
+        assert!(
+            c.level == Level::Fail && c.detail.contains("restart would fail"),
+            "{c:?}"
+        );
+        w(
+            "proc/77/status",
+            "CapEff:\t0000000000000000\nCapBnd:\t000000c000083005\n",
+        );
+        let c = agent_capabilities(d.path());
+        assert!(
+            c.level == Level::Fail && c.detail.contains("runs without CAP_BPF"),
+            "{c:?}"
+        );
     }
 }

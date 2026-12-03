@@ -3,14 +3,15 @@ source: nexwarden-cli/src/tests.rs
 expression: render(false)
 ---
 exit: 6
-CHECK         RESULT  DETAIL
-kernel        fail    Linux 5.10.0-28-amd64 is older than 5.15
-btf           fail    /sys/kernel/btf/vmlinux missing
-cgroup_v2     fail    /sys/fs/cgroup is not cgroup v2
-bpf_lsm       warn    BPF LSM not active (not needed yet; later features use it)
-capabilities  fail    bounding set lacks CAP_BPF, CAP_PERFMON, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH
-clock         warn    system clock not synchronised (event times, DNS TTLs and retention use it)
-disk          fail    50 MiB free for /var/lib/nexwarden
+CHECK               RESULT  DETAIL
+kernel              fail    Linux 5.10.0-28-amd64 is older than 5.15
+btf                 fail    /sys/kernel/btf/vmlinux missing
+cgroup_v2           fail    /sys/fs/cgroup is not cgroup v2
+bpf_lsm             warn    BPF LSM not active (not needed yet; later features use it)
+capabilities        fail    bounding set lacks CAP_BPF, CAP_PERFMON, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH
+agent_capabilities  fail    not running; /etc/systemd/system/nexwardend.service withholds CAP_PERFMON, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH
+clock               warn    system clock not synchronised (event times, DNS TTLs and retention use it)
+disk                fail    50 MiB free for /var/lib/nexwarden
 
 Fixes:
   kernel: upgrade to Linux 5.15 LTS or newer
@@ -18,5 +19,6 @@ Fixes:
   cgroup_v2: boot with systemd.unified_cgroup_hierarchy=1 (default on current distributions)
   bpf_lsm: add bpf to lsm= on the kernel command line, e.g. lsm=lockdown,yama,apparmor,bpf
   capabilities: run nexwardend as root with packaging/nexwardend.service (CapabilityBoundingSet), or a privileged container
+  agent_capabilities: use CapabilityBoundingSet from packaging/nexwardend.service, then `systemctl daemon-reload`
   clock: enable NTP: `timedatectl set-ntp true` (or chrony)
   disk: free at least 100 MiB (1 GiB recommended)

@@ -20,7 +20,7 @@ Every mutating call is appended to `<state_dir>/audit.log` (one JSON object per 
 
 | Command | What it does |
 |---|---|
-| `nexwarden status` | Version, uptime, mode and where it comes from, installed policy (version, generation, kernel entries, identities covered, DNS addresses), event loss, attached programs, detected kernel features. |
+| `nexwarden status` | Version, uptime, mode and where it comes from, installed policy (version, generation, kernel entries, identities covered, DNS addresses), event loss, attached programs, and kernel features detected on the running kernel: BPF helpers, map types, attach types and commands from the kernel's own BTF (so backports count), BTF, cgroup v2 and the active LSMs from sysfs. |
 | `nexwarden mode learn\|audit\|enforce [--dry-run]` | Switches the mode. The choice is stored in `<state_dir>/mode` and wins over `agent.mode` and `--mode` across reloads and restarts. For `enforce`, prints recently observed traffic the installed policy would block. `--dry-run` only reports. |
 | `nexwarden mode --reset` | Drops the stored mode: `agent.mode` from the config file applies again. |
 | `nexwarden events [--follow] [--process X] [--verdict allow\|deny] [--recent N]` | The newest N decisions from the agent's decision log (default 20), then with `--follow` live connection events as they happen. `--process` matches the process name or executable path. |
@@ -30,18 +30,19 @@ Every mutating call is appended to `<state_dir>/audit.log` (one JSON object per 
 | `nexwarden policy validate FILE` | Parses the policy and its includes. |
 | `nexwarden policy lint FILE` | Validates, then reports lint findings. |
 | `nexwarden policy diff FILE [--days N]` | Replays recently observed flows against a policy: what enforce mode would block. |
-| `nexwarden policy apply FILE [--dry-run]` | Installs a policy. Includes are resolved by the CLI and the agent stores one self-contained file per version; it keeps the last 10. An applied version wins over `policy.path` from then on. `--dry-run` validates on the agent without installing. If installing fails, the previous version stays in use. |
+| `nexwarden policy apply FILE [--dry-run]` | Installs a policy. Includes are resolved by the CLI and the agent stores one self-contained file per version; it keeps the last 10. An applied version wins over `policy.path` from then on. `--dry-run` validates on the agent without installing. If installing fails (for example the compiler rejects it), the previous version stays installed and the failed one is not kept; exit 1. |
 | `nexwarden policy rollback [--to V]` | Goes back to the previous version (or version V). Audited like apply. |
 | `nexwarden policy list` | Applied versions, newest first, with who applied them, from where, and their SHA-256; `*` marks the one in use. |
 | `nexwarden policy schema [--pack]` | JSON Schema of policy (or rule pack) files. |
-| `nexwarden doctor` | Checks the host: kernel version (5.15+), BTF, cgroup v2, BPF LSM, the capability bounding set (run as root), clock synchronisation, free space for the state directory, and whether the agent answers. Prints a fix for every problem. |
+| `nexwarden doctor` | Checks the host: kernel version (5.15+), BTF, cgroup v2, BPF LSM, capabilities, clock synchronisation, free space for the state directory, and whether the agent answers. Capabilities are checked twice: whether a root process here can get them (this shell's bounding set; run as root), and for the agent itself: if nexwardend runs, its effective set (what it uses now) and bounding set (whether a restart would work); otherwise the `CapabilityBoundingSet=` of the installed `nexwardend.service`. Prints a fix for every problem. |
 
 `validate`, `lint`, `schema` and `doctor` work without the agent.
 
 ## Output
 
 - Human-readable tables and sentences by default.
-- `--json` or `--yaml` on any command prints the full response for automation. Streams (`events`) print one JSON object per line (JSON Lines), or one YAML document per event.
+- `--json` or `--yaml` on any command prints the full response for automation. Streams (`events`) print one JSON object per line (JSON Lines), or one YAML document per event. `policy generate` prints the policy itself: YAML (with its explanatory comments) by default and with `--yaml`, the same policy as a JSON object with `--json`.
+- Errors go to stderr: `error: <message>`, or with `--json` / `--yaml` an object `{"error": "<message>", "exit_code": N}` in that format.
 - Colour only when stdout is a terminal, and never when `NO_COLOR` is set.
 
 ## Exit codes

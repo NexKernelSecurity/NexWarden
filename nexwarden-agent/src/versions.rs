@@ -30,7 +30,8 @@ pub const KEEP: usize = 10;
 /// What is recorded about a version.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
-    /// Version number (1, 2, ...; never reused).
+    /// Version number (1, 2, ...). Only the number of an apply that failed to
+    /// install is reused: that version is removed again.
     pub version: u64,
     /// `metadata.name`.
     pub name: String,
@@ -170,6 +171,21 @@ impl Versions {
                 _ => Ok(()),
             },
         }
+    }
+
+    /// Removes version `v` (an apply that failed to install). Never the current one.
+    pub fn remove(&self, v: u64) -> anyhow::Result<()> {
+        let _g = self.guard()?;
+        if self.current() == Some(v) {
+            bail!("version {v} is in use");
+        }
+        for p in [self.yaml(v), self.meta_path(v)] {
+            match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The version a rollback goes to: `to`, or the newest one older than current.

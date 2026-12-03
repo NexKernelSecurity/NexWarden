@@ -658,6 +658,83 @@ fn control_plane(cli: &Path) -> anyhow::Result<()> {
         out.trim()
     );
 
+    // A policy the real compiler rejects (65535 ports for the Python identities the
+    // agent knows): nothing changes, and the failed version is not kept.
+    let big = format!("{DIR}/cp-big.yaml");
+    std::fs::write(
+        &big,
+        policy(3).replace("ports: [443]", "ports: [\"1-65535\"]"),
+    )?;
+    let (rc, out) = nexwarden(cli, &["policy", "apply", &big])?;
+    ensure!(
+        rc == 1 && out.contains("still in use") && out.contains("4096"),
+        "oversized policy: rc {rc}: {out}"
+    );
+    let st = json(&["status"])?;
+    ensure!(
+        st["policy"]["name"] == "it-cp-1"
+            && st["policy"]["version"].as_u64() == Some(versions[0])
+            && st["policy"]["error"] == "",
+        "after the failed apply: {}",
+        st["policy"]
+    );
+    let list = json(&["policy", "list"])?;
+    ensure!(
+        list["versions"].as_array().map(Vec::len) == Some(2),
+        "failed version kept: {list}"
+    );
+    println!(
+        "ok  failed apply (compiler rejects it) -> rc 1, version 1 (it-cp-1) reinstalled, no error left, failed version not listed: {}",
+        out.trim()
+    );
+
+    // Features detected on this kernel (its BTF), and doctor against the live agent.
+    let st = json(&["status"])?;
+    let features: Vec<String> = st["kernel"]["features"]
+        .as_array()
+        .context("features")?
+        .iter()
+        .map(|f| {
+            format!(
+                "{}={}",
+                f["name"].as_str().unwrap_or("?"),
+                if f["available"] == true { "yes" } else { "no" }
+            )
+        })
+        .collect();
+    ensure!(
+        features.iter().any(|f| f == "ring_buffer=yes") && features.iter().any(|f| f == "btf=yes"),
+        "features: {features:?}"
+    );
+    println!(
+        "ok  status on {}: {}",
+        st["kernel"]["release"],
+        features.join(" ")
+    );
+    let checks = json(&["doctor", "--state-dir", &format!("{DIR}/state")]);
+    let checks = match checks {
+        Ok(c) => c,
+        Err(e) => bail!("doctor failed on a host that runs the agent: {e:#}"),
+    };
+    let summary: Vec<String> = checks
+        .as_array()
+        .context("doctor checks")?
+        .iter()
+        .map(|c| {
+            format!(
+                "{}={}",
+                c["name"].as_str().unwrap_or("?"),
+                c["level"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    ensure!(
+        summary.iter().any(|s| s == "agent_capabilities=ok")
+            && summary.iter().any(|s| s == "agent=ok"),
+        "doctor: {summary:?}"
+    );
+    println!("ok  doctor (exit 0): {}", summary.join(" "));
+
     // Peer credentials: nobody in the nexwarden group may read but not mutate;
     // nobody outside it cannot even connect (socket 0660 root:nexwarden).
     let gid = std::fs::read_to_string("/etc/group")?
@@ -792,6 +869,7 @@ fn control_plane(cli: &Path) -> anyhow::Result<()> {
         ("ApplyPolicy", "ok"),
         ("ApplyPolicy", "ok"),
         ("RollbackPolicy", "ok"),
+        ("ApplyPolicy", "error"),
         ("RollbackPolicy", "denied"),
         ("SetMode", "ok"),
         ("SetMode", "ok"),

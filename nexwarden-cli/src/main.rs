@@ -182,15 +182,43 @@ const BLOCKED_HEAD: [&str; 8] = [
 
 /// A loaded policy as one file (includes resolved), for `policy apply`.
 fn flatten(p: &nexwarden_policy::Policy) -> R<String> {
-    let f = PolicyFile {
+    serde_yaml_ng::to_string(&policy_file(p)).map_err(|e| Fail::new(exit::ERROR, e.to_string()))
+}
+
+/// A loaded policy as a policy file without includes.
+fn policy_file(p: &nexwarden_policy::Policy) -> PolicyFile {
+    PolicyFile {
         api_version: ApiVersion::V1,
         kind: PolicyKind::Policy,
         metadata: p.metadata.clone(),
         default_action: p.default_action,
         include: Vec::new(),
         rules: p.rules.clone(),
-    };
-    serde_yaml_ng::to_string(&f).map_err(|e| Fail::new(exit::ERROR, e.to_string()))
+    }
+}
+
+/// The output format the command line asks for.
+pub fn format_of(cli: &Cli) -> Format {
+    if cli.json {
+        Format::Json
+    } else if cli.yaml {
+        Format::Yaml
+    } else {
+        Format::Human
+    }
+}
+
+/// An error as printed on stderr: `error: ...`, or with --json / --yaml an object
+/// `{error, exit_code}` so automation can read it.
+pub fn render_error(format: Format, f: &Fail) -> String {
+    let v = json!({ "error": f.msg, "exit_code": f.code });
+    match format {
+        Format::Human => format!("error: {}\n", f.msg),
+        Format::Json => format!("{v}\n"),
+        Format::Yaml => {
+            serde_yaml_ng::to_string(&v).unwrap_or_else(|_| format!("error: {}\n", f.msg))
+        }
+    }
 }
 
 fn load_policy(file: &Path) -> R<nexwarden_policy::Policy> {
@@ -210,13 +238,7 @@ async fn export(socket: &Path, days: Option<u32>) -> R<Observed> {
 
 /// Runs a command, writing to `w`. Returns the exit code.
 pub async fn run(cli: Cli, w: &mut dyn Write, color: bool) -> R<u8> {
-    let format = if cli.json {
-        Format::Json
-    } else if cli.yaml {
-        Format::Yaml
-    } else {
-        Format::Human
-    };
+    let format = format_of(&cli);
     let mut o = Out { w, format, color };
     let socket = cli.socket.as_path();
     match cli.cmd {
@@ -534,35 +556,42 @@ pub async fn run(cli: Cli, w: &mut dyn Write, color: bool) -> R<u8> {
         }
         Cmd::Doctor { state_dir, root } => {
             let mut checks = doctor::run(&root, &state_dir, &doctor::RealSys);
-            // Is the agent itself up? Informational.
-            let agent = match client(socket).await {
-                Ok(mut c) => match c.status(pb::StatusRequest {}).await {
-                    Ok(s) => doctor::Check {
-                        name: "agent",
-                        level: doctor::Level::Ok,
-                        detail: format!("nexwardend running, mode {}", s.get_ref().mode),
-                        fix: String::new(),
-                    },
-                    Err(e) => doctor::Check {
-                        name: "agent",
-                        level: doctor::Level::Warn,
-                        detail: format!("nexwardend answered: {}", e.message()),
-                        fix: "run as root or as a member of the nexwarden group".into(),
-                    },
-                },
-                Err(f) => doctor::Check {
-                    name: "agent",
-                    level: doctor::Level::Warn,
-                    detail: f.msg,
-                    fix: "systemctl start nexwardend".into(),
-                },
-            };
-            checks.push(agent);
+            checks.push(agent_check(socket).await);
             return print_doctor(&mut o, &checks);
         }
         Cmd::Policy(p) => return policy(&mut o, socket, p).await,
     }
     Ok(exit::OK)
+}
+
+/// Is the agent up and answering this user? Informational (never a failure).
+async fn agent_check(socket: &Path) -> doctor::Check {
+    let (level, detail, fix) = match client(socket).await {
+        Ok(mut c) => match c.status(pb::StatusRequest {}).await {
+            Ok(s) => (
+                doctor::Level::Ok,
+                format!("nexwardend running, mode {}", s.get_ref().mode),
+                "",
+            ),
+            Err(e) => (
+                doctor::Level::Warn,
+                format!("nexwardend answered: {}", e.message()),
+                "run as root or as a member of the nexwarden group",
+            ),
+        },
+        Err(f) if f.code == exit::DENIED => (
+            doctor::Level::Warn,
+            f.msg,
+            "run as root or as a member of the nexwarden group",
+        ),
+        Err(f) => (doctor::Level::Warn, f.msg, "systemctl start nexwardend"),
+    };
+    doctor::Check {
+        name: "agent",
+        level,
+        detail,
+        fix: fix.into(),
+    }
 }
 
 fn print_doctor(o: &mut Out<'_>, checks: &[doctor::Check]) -> R<u8> {
@@ -678,7 +707,7 @@ async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
                 },
             );
             // Never hand out something that does not load.
-            nexwarden_policy::from_str(&yaml, "generated policy").map_err(|e| {
+            let generated = nexwarden_policy::from_str(&yaml, "generated policy").map_err(|e| {
                 Fail::new(
                     exit::ERROR,
                     format!("generated policy does not validate (bug): {e}"),
@@ -699,6 +728,11 @@ async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
                             obs.identities.len()
                         )?;
                     }
+                }
+                // YAML is the policy's own format (with its comments); JSON is the same
+                // policy as a JSON object.
+                None if o.format == Format::Json => {
+                    o.structured(&policy_file(&generated))?;
                 }
                 None => o.w.write_all(yaml.as_bytes())?,
             }
@@ -881,19 +915,13 @@ async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let format = if cli.json {
-        Format::Json
-    } else if cli.yaml {
-        Format::Yaml
-    } else {
-        Format::Human
-    };
+    let format = format_of(&cli);
     let mut stdout = std::io::stdout();
     match run(cli, &mut stdout, output::color_enabled(format)).await {
         Ok(code) => ExitCode::from(code),
         Err(f) => {
             let _ = stdout.flush();
-            let _ = writeln!(std::io::stderr(), "error: {}", f.msg);
+            let _ = write!(std::io::stderr(), "{}", render_error(format, &f));
             ExitCode::from(f.code)
         }
     }

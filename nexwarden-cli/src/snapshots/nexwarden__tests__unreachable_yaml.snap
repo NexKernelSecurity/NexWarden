@@ -1,0 +1,7 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(none, &[\"--yaml\", \"status\"]).await"
+---
+exit: 3
+error: cannot reach nexwardend at /nonexistent/nexwarden/api.sock (is it running?)
+exit_code: 3

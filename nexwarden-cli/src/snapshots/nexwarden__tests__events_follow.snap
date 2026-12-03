@@ -1,0 +1,8 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"events\", \"--follow\", \"--process\", \"collector\"]).await"
+---
+exit: 0
+TIME                        VERDICT     PID  PROCESS                          DIR      PROTO REMOTE                                   FLAGS
+2026-11-30T00:53:20Z        allow       812  /opt/historian/bin/collector     outbound tcp   10.20.0.7:502
+2026-11-30T00:53:22Z        allow       812  /opt/historian/bin/collector     outbound tcp   10.20.0.8:502
