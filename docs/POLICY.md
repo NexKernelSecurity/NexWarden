@@ -84,9 +84,11 @@ Limits:
    - comments carry counts and first/last seen.
 
    Selectors use exe, unit, image and user; `--pin-sha256` adds the binary hash, after which upgrades need a new policy.
-3. **Review and diff.** `nexwarden policy diff policy.yaml --days 7` replays the observed traffic of the last N days against the policy. It lists what would be blocked and what only an audit rule allows, and exits 2 if anything would be blocked.
-4. **Audit.** Install the policy and set `agent.mode = "audit"`, then `systemctl reload nexwardend`. Would-be denies are logged (decision log, `would_deny` flag) but allowed.
-5. **Enforce.** Set `agent.mode = "enforce"` and reload. Policy and mode changes take effect atomically, without restarting the agent.
+3. **Review and diff.** `nexwarden policy diff policy.yaml --days 7` replays the observed traffic of the last N days against the policy. It lists what would be blocked and what only an audit rule allows, and exits 6 if anything would be blocked (exit codes: docs/CLI.md).
+4. **Audit.** `nexwarden policy apply policy.yaml` and `nexwarden mode audit`. Would-be denies are logged (decision log, `would_deny` flag; `nexwarden events --verdict deny` or `--follow`) but allowed.
+5. **Enforce.** `nexwarden mode enforce --dry-run` shows what recent traffic would be blocked; then `nexwarden mode enforce`. Policy and mode changes take effect atomically, without restarting the agent; `nexwarden policy rollback` returns to the previous version.
+
+Instead of the CLI, the policy can live at `policy.path` with `agent.mode` in the config file and `systemctl reload nexwardend`. Once a version has been applied with `policy apply`, it takes precedence over `policy.path`; likewise `nexwarden mode` over `agent.mode` (until `nexwarden mode --reset`).
 
 ## How a policy reaches the kernel
 

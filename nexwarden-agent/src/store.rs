@@ -375,6 +375,20 @@ pub struct StoreReader {
 }
 
 impl StoreReader {
+    /// The newest `n` decision records, oldest first.
+    pub fn recent_decisions(&self, n: usize) -> anyhow::Result<Vec<serde_json::Value>> {
+        let txn = self.db.begin_read()?;
+        let mut out = Vec::with_capacity(n);
+        for e in txn.open_table(DECISIONS)?.iter()?.rev().take(n) {
+            let (_, v) = e?;
+            if let Ok(v) = serde_json::from_slice(v.value()) {
+                out.push(v);
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Identities, flows last seen at or after `since_ms`, and DNS answers.
     pub fn export(&self, since_ms: u64, now_ms: u64) -> anyhow::Result<Observed> {
         let txn = self.db.begin_read()?;

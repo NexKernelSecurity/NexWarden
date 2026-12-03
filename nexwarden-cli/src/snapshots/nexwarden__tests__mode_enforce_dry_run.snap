@@ -1,0 +1,9 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"mode\", \"enforce\", \"--dry-run\"]).await"
+---
+exit: 6
+Dry run: the mode would change audit -> enforce.
+Recently observed traffic the installed policy blocks (7 connections):
+CONNS  LAST SEEN             EXECUTABLE     USER  DIR       PROTO  PEER                            PORT
+7      2026-11-30T00:53:20Z  /usr/bin/curl  root  outbound  tcp    93.184.216.34/32 (example.com)  443

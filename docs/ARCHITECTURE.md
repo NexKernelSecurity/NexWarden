@@ -107,9 +107,15 @@ A decision reads `MODE` once and uses one bank throughout, so it sees either the
 
 **DNS.** `dns:` targets come from the agent's own lookups (`dns.resolve`: resolv.conf nameservers, TTL-driven refresh), valid for every identity a rule selects, and, with `dns.sniff`, from DNS responses seen through a BPF-filtered AF_PACKET socket. A sniffed answer counts only for the identity that read it: the pipeline pairs it (server address, client port, within 3 s, oldest first) with the `recvmsg` event of the process reading it. Unpaired answers go to the store for `policy generate` only. The compiler asks for a name's addresses per identity (`eval::Resolve`). A new address schedules a reinstall, debounced to at most one per second. Limits are in docs/POLICY.md.
 
-## Local API and CLI
+## Control plane (API and CLI)
 
-`nexwardend` serves a unix socket (`api.socket`, mode 0600, one JSON request and one JSON answer per connection). `status` returns the mode, the installed policy and metrics. `export` returns identities, flows and DNS answers from the store; redb permits concurrent readers, so the API thread reads while the pipeline writes. The `nexwarden` CLI uses it for `status`, `policy generate` and `policy diff`; `policy validate` and `policy schema` work offline.
+`nexwardend` serves the gRPC service `nexwarden.v1.Agent` (crate `nexwarden-api`, tonic; the `.proto` is compiled by protox, so builds need no `protoc`) on the unix socket `api.socket`. The socket is bound before capabilities are dropped, as `0660 root:nexwarden`. Each call is authorised by the caller's `SO_PEERCRED` credentials: read-only calls need root or the `nexwarden` group (primary, or supplementary from `/proc/<pid>/status`); mutating calls need root and are appended to `<state_dir>/audit.log`, denied attempts included. Commands, output formats and exit codes: docs/CLI.md.
+
+How the API reaches the rest of the agent:
+- **Reads** go to the redb store directly (`StoreReader`; redb allows readers alongside the pipeline's writer) and to shared status (policy status, metrics, start-up facts: kernel release, detected features, attached programs).
+- **Events:** the pipeline publishes each connect event to a bounded broadcast channel when someone follows (`nexwarden events --follow`); a subscriber that falls behind skips events, the pipeline never waits. Recent events come from the decision log.
+- **Policy apply / rollback:** the API stores the version in `<state_dir>/policies` (`versions.rs`: one self-contained YAML per version plus metadata, the last 10 kept, `current` replaced atomically), then asks the pipeline thread over a bounded command channel to reload. The engine loads the current version (or `policy.path` if none was ever applied) and installs it through the inactive bank as usual. If the install fails, the API switches `current` back and reloads the previous version.
+- **Mode:** the API writes `<state_dir>/mode` and triggers the same configuration reload as SIGHUP; the override wins over `agent.mode`. The kernel MODE write happens in the pipeline as for any reload.
 
 ## Events (JSON lines on stdout)
 

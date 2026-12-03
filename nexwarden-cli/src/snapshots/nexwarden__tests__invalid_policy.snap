@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: out
+---
+exit: 5
+error: bad.yaml:6:5: rules[0]: exe "curl" must be an absolute path, a glob starting with `*`, or comm:<name>

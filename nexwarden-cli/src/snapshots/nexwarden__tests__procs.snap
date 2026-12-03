@@ -1,0 +1,8 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"procs\"]).await"
+---
+exit: 0
+IDENTITY  EXECUTABLE                    USER   UNIT/IMAGE         FLOWS  CONNS  LAST SEEN
+42        /opt/historian/bin/collector  scada  historian.service  2      1204   2026-11-30T00:53:25Z
+7         /usr/bin/curl (partial)       root   -                  1      7      2026-11-30T00:53:21Z

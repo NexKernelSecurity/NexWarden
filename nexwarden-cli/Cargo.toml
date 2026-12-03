@@ -11,8 +11,24 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+libc = { workspace = true }
+nexwarden-api = { workspace = true }
 nexwarden-policy = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "net"] }
+tonic = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+tempfile = { workspace = true }
+tokio-stream = { workspace = true }
+
+[build-dependencies]
+clap = { workspace = true }
+clap_complete = { workspace = true }
+clap_mangen = { workspace = true }
 
 [[bin]]
 name = "nexwarden"

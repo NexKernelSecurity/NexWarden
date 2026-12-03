@@ -14,8 +14,9 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 |---|---|---|---|
 | `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
-| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `pipeline.rs`, `store.rs`), and handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
-| `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI: `policy validate/schema/generate/diff`, `status` (talks to nexwardend over `api.socket`). |
+| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `pipeline.rs`, `store.rs`), handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`), and serves the control plane (`api.rs`, `versions.rs`, `audit.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
+| `nexwarden-api` | lib | Apache-2.0 | Control plane API: `proto/nexwarden/v1/agent.proto` (gRPC package `nexwarden.v1`, compiled by protox in `build.rs`, no `protoc`), generated tonic client/server, and the unix-socket client `connect`. |
+| `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI (docs/CLI.md): `status`, `mode`, `events`, `procs`, `flows`, `policy generate/validate/lint/diff/apply/rollback/list/schema`, `doctor`. Commands live in `src/cli.rs` (clap + std only: `build.rs` includes it to generate completions and man pages). Snapshot tests (insta) against a mock API server. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes, JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
 | `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
 
@@ -84,6 +85,8 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 - Never write `IDENTITY` from data you can't tie to the current holder of the pid (check the `/proc` start time). Never overwrite a non-zero identity except right after an exec.
 - New config keys go into `config.rs` *and* the ```toml block in docs/CONFIG.md; a unit test compares the two. Mark settings that need a restart in `Config::restart_required`.
 - Capability changes are reflected in `ops::required`, docs/PRIVILEGES.md and `packaging/nexwardend.service`.
+- API changes are backwards compatible within `nexwarden.v1` (new fields and calls only; never renumber or reuse a field). Every call authorises first: read-only calls `Access::Read`, anything that changes the agent `Access::Write` plus an audit record (also when denied or failing).
+- CLI output changes update the insta snapshots (`INSTA_UPDATE=always cargo test -p nexwarden-cli`, then review the diff). Exit codes are documented in docs/CLI.md; don't change their meaning.
 
 ## Kernel support
 

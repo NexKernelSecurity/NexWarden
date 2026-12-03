@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: apply
+---
+exit: 0
+Applied POLICY as version 4 ("plant-a", 2 rules), kernel generation 10

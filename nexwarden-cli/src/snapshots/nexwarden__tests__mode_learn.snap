@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"mode\", \"learn\"]).await"
+---
+exit: 0
+Mode: audit -> learn

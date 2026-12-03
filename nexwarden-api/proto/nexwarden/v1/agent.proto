@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 NEXKERNEL
+
+// Control plane between nexwardend and the nexwarden CLI, served over the unix
+// socket api.socket (root:nexwarden 0660). Every call is authorised by the
+// caller's peer credentials: read-only calls need root or membership of the
+// nexwarden group, mutating calls (marked below) need root and are written to
+// the audit log.
+syntax = "proto3";
+
+package nexwarden.v1;
+
+service Agent {
+  // Mode, kernel features, attached programs, event loss, uptime, policy.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Recent decisions, then (with follow) live connection events.
+  rpc Events(EventsRequest) returns (stream Event);
+  // Identities with their connection counts.
+  rpc Procs(ProcsRequest) returns (ProcsResponse);
+  // Aggregated flows of one identity.
+  rpc Flows(FlowsRequest) returns (FlowsResponse);
+  // Everything `policy generate` and `policy diff` need, as JSON.
+  rpc Export(ExportRequest) returns (ExportResponse);
+  // Applied policy versions (newest first).
+  rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
+  // Mutating (root, audited) unless dry_run.
+  rpc SetMode(SetModeRequest) returns (SetModeResponse);
+  // Mutating (root, audited) unless dry_run.
+  rpc ApplyPolicy(ApplyPolicyRequest) returns (ApplyPolicyResponse);
+  // Mutating (root, audited).
+  rpc RollbackPolicy(RollbackPolicyRequest) returns (RollbackPolicyResponse);
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  // nexwardend version.
+  string version = 1;
+  // learn, audit or enforce.
+  string mode = 2;
+  // "config" or "nexwarden mode" (persisted override).
+  string mode_source = 3;
+  // Action for processes without an identity.
+  string unknown_action = 4;
+  uint64 uptime_secs = 5;
+  KernelInfo kernel = 6;
+  // Attached kernel programs.
+  repeated string programs = 7;
+  EventLoss loss = 8;
+  PolicyInfo policy = 9;
+  // All agent counters.
+  map<string, uint64> metrics = 10;
+}
+
+message KernelInfo {
+  // Kernel release, e.g. 5.15.0-203-generic.
+  string release = 1;
+  repeated Feature features = 2;
+}
+
+message Feature {
+  string name = 1;
+  bool available = 2;
+  // Why, or what it needs.
+  string detail = 3;
+}
+
+message EventLoss {
+  // Events lost because the kernel ring buffer was full.
+  uint64 kernel_dropped = 1;
+  // Events dropped because the pipeline was behind.
+  uint64 channel_dropped = 2;
+  // Events read from the ring buffer.
+  uint64 events_read = 3;
+}
+
+message PolicyInfo {
+  // metadata.name of the installed policy (empty: none).
+  string name = 1;
+  // Applied version in use (0: the config file's policy.path).
+  uint64 version = 2;
+  // File the policy was loaded from.
+  string source = 3;
+  // MODE.policy_gen after the last install.
+  uint32 generation = 4;
+  uint64 entries = 5;
+  uint64 covered = 6;
+  uint64 dns_resolved = 7;
+  uint64 dns_learned = 8;
+  // Last load or install error (the previous policy stays installed).
+  string error = 9;
+}
+
+message EventsRequest {
+  // Keep streaming live events after the recent ones.
+  bool follow = 1;
+  // Only events whose comm or executable contains this.
+  string process = 2;
+  // Only this verdict: "allow" or "deny" (empty: any).
+  string verdict = 3;
+  // Recent decisions to send first (0: none).
+  uint32 recent = 4;
+}
+
+message Event {
+  // RFC 3339.
+  string time = 1;
+  uint32 tgid = 2;
+  string comm = 3;
+  string exe = 4;
+  uint64 identity_id = 5;
+  string hook = 6;
+  string direction = 7;
+  string protocol = 8;
+  string local = 9;
+  string remote = 10;
+  // allow or deny.
+  string verdict = 11;
+  string mode = 12;
+  repeated string flags = 13;
+  // The full record as JSON.
+  string json = 14;
+}
+
+message ProcsRequest {
+  // Count connections seen in the last N days (0: all retained).
+  uint32 since_days = 1;
+}
+
+message Identity {
+  uint64 id = 1;
+  string exe = 2;
+  string sha256 = 3;
+  string unit = 4;
+  string image = 5;
+  string user = 6;
+  bool partial = 7;
+  uint64 first_seen_ms = 8;
+  // Distinct aggregated flows.
+  uint64 flows = 9;
+  // Connections.
+  uint64 connections = 10;
+  uint64 last_seen_ms = 11;
+}
+
+message ProcsResponse { repeated Identity identities = 1; }
+
+message FlowsRequest {
+  // identity_id, or a substring of the executable path.
+  string identity = 1;
+  // Flows seen in the last N days (0: all retained).
+  uint32 since_days = 2;
+}
+
+message Flow {
+  uint64 identity = 1;
+  string exe = 2;
+  // outbound or inbound.
+  string direction = 3;
+  string protocol = 4;
+  // Peer prefix.
+  string peer = 5;
+  // DNS name seen for the peer, if any.
+  string name = 6;
+  uint32 port = 7;
+  uint64 count = 8;
+  uint64 first_ms = 9;
+  uint64 last_ms = 10;
+}
+
+message FlowsResponse { repeated Flow flows = 1; }
+
+message ExportRequest {
+  // Flows seen in the last N days (0: the agent's learn.window_days).
+  uint32 since_days = 1;
+}
+
+message ExportResponse {
+  // nexwarden_policy::observed::Observed as JSON.
+  string observed_json = 1;
+}
+
+message PolicyVersion {
+  uint64 version = 1;
+  // metadata.name.
+  string name = 2;
+  uint64 applied_ms = 3;
+  // User who applied it.
+  string applied_by = 4;
+  // File it was applied from (on the CLI's host).
+  string source = 5;
+  // SHA-256 of the stored (flattened) policy.
+  string sha256 = 6;
+  uint32 rules = 7;
+  // In use now.
+  bool current = 8;
+}
+
+message ListPoliciesRequest {}
+
+message ListPoliciesResponse { repeated PolicyVersion versions = 1; }
+
+message SetModeRequest {
+  // learn, audit or enforce; empty with reset.
+  string mode = 1;
+  // Only report what would change (read-only).
+  bool dry_run = 2;
+  // Drop the persisted override: agent.mode from the config file applies again.
+  bool reset = 3;
+}
+
+message BlockedFlow {
+  string exe = 1;
+  string user = 2;
+  string direction = 3;
+  string protocol = 4;
+  string peer = 5;
+  string name = 6;
+  uint32 port = 7;
+  uint64 count = 8;
+  uint64 last_ms = 9;
+}
+
+message SetModeResponse {
+  string previous = 1;
+  string mode = 2;
+  // False for dry runs.
+  bool applied = 3;
+  // For enforce: recently observed flows the installed policy would block.
+  repeated BlockedFlow would_block = 4;
+  uint64 would_block_connections = 5;
+}
+
+message ApplyPolicyRequest {
+  // A single policy file (includes already resolved).
+  string yaml = 1;
+  // Where it came from, for the record.
+  string source = 2;
+  // Validate and compile only.
+  bool dry_run = 3;
+}
+
+message ApplyPolicyResponse {
+  PolicyVersion version = 1;
+  // Lint findings.
+  repeated string lint = 2;
+  uint32 generation = 3;
+}
+
+message RollbackPolicyRequest {
+  // Version to go back to (0: the one before the current).
+  uint64 to_version = 1;
+}
+
+message RollbackPolicyResponse {
+  uint64 from_version = 1;
+  PolicyVersion version = 2;
+  uint32 generation = 3;
+}

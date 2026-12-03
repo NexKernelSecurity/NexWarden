@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"--json\", \"events\", \"--verdict\", \"deny\"]).await"
+---
+exit: 0
+{"time":"2026-11-30T00:53:21Z","tgid":977,"comm":"curl","exe":"/usr/bin/curl","identity_id":42,"hook":"connect4","direction":"outbound","protocol":"tcp","local":"10.0.0.5:51000","remote":"93.184.216.34:443","verdict":"deny","mode":"enforce","flags":["would_deny","no_rule"],"json":"{}"}

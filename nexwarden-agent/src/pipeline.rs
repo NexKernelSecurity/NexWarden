@@ -21,6 +21,7 @@ use nexwarden_common::{ConnectEvent, direction, family, flags, hook, verdict};
 use serde_json::{Value, json};
 
 use crate::{
+    api::Command,
     cache::BoundedMap,
     config::Config,
     dns,
@@ -104,6 +105,8 @@ pub struct Pipeline<M: KernelMaps> {
     engine: Engine,
     dns_rx: Option<Receiver<dns::Update>>,
     dns_pair: dns::Pairing,
+    commands: Option<Receiver<Command>>,
+    live: Option<tokio::sync::broadcast::Sender<Arc<Value>>>,
     /// During the startup scan: publish IDENTITY only after one policy install.
     deferred: Option<Vec<u32>>,
     install_pending: bool,
@@ -126,6 +129,8 @@ impl<M: KernelMaps> Pipeline<M> {
             engine,
             dns_rx: None,
             dns_pair: dns::Pairing::default(),
+            commands: None,
+            live: None,
             deferred: None,
             install_pending: false,
             procs: BoundedMap::new(entries),
@@ -153,6 +158,43 @@ impl<M: KernelMaps> Pipeline<M> {
     pub fn with_dns(mut self, rx: Receiver<dns::Update>) -> Self {
         self.dns_rx = Some(rx);
         self
+    }
+
+    /// API commands, and the live event feed for `nexwarden events --follow`.
+    pub fn with_api(
+        mut self,
+        commands: Receiver<Command>,
+        live: tokio::sync::broadcast::Sender<Arc<Value>>,
+    ) -> Self {
+        self.commands = Some(commands);
+        self.live = Some(live);
+        self
+    }
+
+    fn drain_commands(&mut self) {
+        let Some(rx) = &self.commands else { return };
+        let cmds: Vec<Command> = rx.try_iter().take(16).collect();
+        for c in cmds {
+            match c {
+                Command::ReloadPolicy(reply) => {
+                    self.load_policy();
+                    let s = self
+                        .engine
+                        .status
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    let _ = reply.send(match s.error {
+                        Some(e) => Err(e),
+                        None => Ok(s.generation),
+                    });
+                }
+            }
+        }
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.live.as_ref().is_some_and(|t| t.receiver_count() > 0)
     }
 
     /// Loads (or reloads) the policy file and installs it.
@@ -287,11 +329,18 @@ impl<M: KernelMaps> Pipeline<M> {
                     self.dns_read(c, entry.as_deref());
                 }
                 self.evaluate(c, entry.as_deref());
-                self.wants_output()
-                    .then(|| self.connect_json(c, entry.as_deref()))
+                (self.wants_output() || self.has_subscribers()).then(|| {
+                    let v = self.connect_json(c, entry.as_deref());
+                    if let Some(tx) = &self.live {
+                        let _ = tx.send(Arc::new(v.clone()));
+                    }
+                    v
+                })
             }
         };
-        if let Some(line) = line {
+        if let Some(line) = line
+            && self.wants_output()
+        {
             self.emit(&line);
         }
     }
@@ -483,6 +532,7 @@ impl<M: KernelMaps> Pipeline<M> {
             }
             heartbeat.store(events::monotonic_ns(), Relaxed);
             self.drain_dns();
+            self.drain_commands();
             if cfg_rx.has_changed().unwrap_or(false) {
                 let cfg = Arc::clone(&cfg_rx.borrow_and_update());
                 self.set_config(cfg);

@@ -1,0 +1,8 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"flows\", \"--identity\", \"collector\"]).await"
+---
+exit: 0
+IDENTITY  EXECUTABLE                    DIR       PROTO  PEER                             PORT  CONNS  FIRST SEEN            LAST SEEN
+42        /opt/historian/bin/collector  outbound  tcp    10.20.0.0/24                     502   1200   2026-11-30T00:53:20Z  2026-11-30T00:53:25Z
+42        /opt/historian/bin/collector  outbound  tcp    10.0.0.53/32 (hist.plant.local)  5432  4      2026-11-30T00:53:20Z  2026-11-30T00:53:25Z

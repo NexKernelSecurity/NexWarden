@@ -16,6 +16,8 @@
 //! 4. `dns:` rules: an answer a process reads (kernel recvmsg hook + sniffer)
 //!    opens the name's addresses for that process's identity only; with
 //!    `dns.resolve` the agent's own resolution opens them for every selected one.
+//! 5. Control plane: `policy apply` twice, `policy rollback`, `mode`, read-only
+//!    access for the nexwarden group, root-only mutations, and the audit log.
 //!
 //! Events carry host (initial PID namespace) tgids, and the test may itself run in a
 //! child PID namespace (containers, WSL2). So it never trusts its own view of PIDs:
@@ -43,6 +45,8 @@ const IDENTITY_ID: u64 = 4242;
 const EPERM: &str = "1";
 const T: Duration = Duration::from_secs(15);
 const DIR: &str = "/tmp/nexwarden-it";
+/// Group with read-only API access.
+const GROUP: &str = "nexwarden";
 
 fn config_toml(mode: &str) -> String {
     config_toml_dns(mode, true)
@@ -91,7 +95,7 @@ fn nexwarden(cli: &Path, args: &[&str]) -> anyhow::Result<(i32, String)> {
 fn status(cli: &Path, pred: &dyn Fn(&Value) -> bool) -> anyhow::Result<Value> {
     let deadline = Instant::now() + T;
     loop {
-        let (rc, out) = nexwarden(cli, &["status"])?;
+        let (rc, out) = nexwarden(cli, &["--json", "status"])?;
         if rc == 0
             && let Ok(v) = serde_json::from_str::<Value>(&out)
             && pred(&v)
@@ -145,6 +149,8 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     mount_bpffs()?;
     let _ = std::fs::remove_dir_all(DIR);
     std::fs::create_dir_all(DIR)?;
+    // Read-only API access is for this group (the agent looks it up at start).
+    let _ = Command::new("groupadd").args(["-f", GROUP]).status();
     std::fs::write(format!("{DIR}/config.toml"), config_toml("audit"))?;
     let (agent, events) = start_agent(agent)?;
     let me = Events {
@@ -156,6 +162,7 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     me.enforcement()?;
     me.learn_generate_enforce(agent.0.id(), cli)?;
     me.dns_rules(agent.0.id(), cli)?;
+    control_plane(cli)?;
     drop(agent);
     ensure!(
         !Path::new(PIN_DIR).join(maps::POLICY_0).exists(),
@@ -541,14 +548,20 @@ impl Events {
                 "ok  probe (root) resolved dns.google -> {addrs}; kernel saw it read the answer from {} at {}",
                 ev["remote"], ev["local"]
             );
-            status(cli, &|v| {
-                v["policy"]["dns_learned"].as_u64().unwrap_or(0) > 0
-            })?;
-            let rc = root.send("tcp", "8.8.8.8", 443)?;
-            ensure!(
-                rc == "0",
-                "root: 8.8.8.8:443 after its own answer returned {rc}"
-            );
+            // Other identities (systemd-resolved reading the upstream answer) learn
+            // too, so wait for the probe's own connection rather than a count.
+            let deadline = Instant::now() + T;
+            loop {
+                let rc = root.send("tcp", "8.8.8.8", 443)?;
+                if rc == "0" {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "root: 8.8.8.8:443 after its own answer returned {rc}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
             let rc = nobody.send("tcp", "8.8.8.8", 443)?;
             ensure!(
                 rc == EPERM,
@@ -581,6 +594,222 @@ impl Events {
         let _ = reload(agent_pid, &config_toml("audit"));
         result
     }
+}
+
+/// `policy apply` -> `apply` -> `rollback` through the CLI and the agent's API,
+/// the read/write split by peer credentials, `mode`, and the audit log. Runs last:
+/// applied versions and the mode override take precedence over the config file.
+fn control_plane(cli: &Path) -> anyhow::Result<()> {
+    let policy = |n: u32| {
+        format!(
+            "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: {{ name: it-cp-{n} }}\ndefaultAction: allow\nrules:\n  - name: probe\n    selector: {{ exe: \"/usr/bin/python3*\" }}\n    network: [ {{ protocol: tcp, cidr: 10.{n}.0.0/16, ports: [443] }} ]\n"
+        )
+    };
+    let json = |args: &[&str]| -> anyhow::Result<Value> {
+        let mut a = vec!["--json"];
+        a.extend_from_slice(args);
+        let (rc, out) = nexwarden(cli, &a)?;
+        ensure!(rc == 0, "nexwarden {args:?} exited {rc}: {out}");
+        Ok(serde_json::from_str(&out)?)
+    };
+    let mut versions = Vec::new();
+    for n in [1, 2] {
+        let file = format!("{DIR}/cp-{n}.yaml");
+        std::fs::write(&file, policy(n))?;
+        let r = json(&["policy", "apply", &file])?;
+        versions.push(
+            r["version"]["version"]
+                .as_u64()
+                .context("applied version")?,
+        );
+    }
+    let st = json(&["status"])?;
+    ensure!(
+        st["policy"]["name"] == "it-cp-2" && st["policy"]["version"].as_u64() == Some(versions[1]),
+        "after two applies: {}",
+        st["policy"]
+    );
+    println!(
+        "ok  policy apply x2 -> versions {versions:?}, it-cp-2 installed (generation {})",
+        st["policy"]["generation"]
+    );
+
+    let (rc, out) = nexwarden(cli, &["policy", "rollback"])?;
+    ensure!(rc == 0, "rollback exited {rc}: {out}");
+    let st = json(&["status"])?;
+    ensure!(
+        st["policy"]["name"] == "it-cp-1",
+        "after rollback: {}",
+        st["policy"]
+    );
+    let list = json(&["policy", "list"])?;
+    let current: Vec<u64> = list["versions"]
+        .as_array()
+        .context("versions")?
+        .iter()
+        .filter(|v| v["current"] == true)
+        .filter_map(|v| v["version"].as_u64())
+        .collect();
+    ensure!(current == [versions[0]], "current after rollback: {list}");
+    println!(
+        "ok  policy rollback -> {} (version {}) installed again: {}",
+        st["policy"]["name"],
+        versions[0],
+        out.trim()
+    );
+
+    // Peer credentials: nobody in the nexwarden group may read but not mutate;
+    // nobody outside it cannot even connect (socket 0660 root:nexwarden).
+    let gid = std::fs::read_to_string("/etc/group")?
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(&format!("{}:x:", GROUP))?
+                .split(':')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .context("nexwarden group")?;
+    let as_nobody = |groups: Option<u32>, args: &[&str]| -> anyhow::Result<(i32, String)> {
+        let mut c = Command::new("setpriv");
+        c.args(["--reuid=65534", "--regid=65534"]);
+        match groups {
+            Some(g) => c.arg(format!("--groups={g}")),
+            None => c.arg("--clear-groups"),
+        };
+        let o = c
+            .arg(cli)
+            .arg("--socket")
+            .arg(format!("{DIR}/api.sock"))
+            .args(args)
+            .output()?;
+        Ok((
+            o.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ))
+    };
+    let (rc, out) = as_nobody(Some(gid), &["status"])?;
+    ensure!(rc == 0, "group member status exited {rc}: {out}");
+    let (rc, out) = as_nobody(Some(gid), &["policy", "rollback"])?;
+    ensure!(
+        rc == 4 && out.contains("root only"),
+        "group member rollback: rc {rc}: {out}"
+    );
+    let (rc, out) = as_nobody(None, &["status"])?;
+    ensure!(rc == 4, "non-member status: rc {rc}: {out}");
+    println!(
+        "ok  peer credentials: nexwarden group may read (status rc 0) but not roll back (rc 4); others cannot connect (rc 4)"
+    );
+
+    let st = json(&["mode", "learn"])?;
+    ensure!(st["applied"] == true, "mode learn: {st}");
+    let st = json(&["status"])?;
+    ensure!(
+        st["mode"] == "learn" && st["mode_source"] == "nexwarden mode",
+        "after mode learn: {st}"
+    );
+    let st = json(&["mode", "--reset"])?;
+    ensure!(st["applied"] == true, "mode --reset: {st}");
+    let st = json(&["status"])?;
+    ensure!(
+        st["mode"] == "audit" && st["mode_source"] == "config",
+        "after mode --reset: {st}"
+    );
+    println!(
+        "ok  mode learn (persisted override) and mode --reset (back to the config file's audit)"
+    );
+
+    // Live events: follow, then make a connection and expect it on the stream.
+    let mut follow = Guard(
+        Command::new(cli)
+            .arg("--socket")
+            .arg(format!("{DIR}/api.sock"))
+            .args([
+                "--json",
+                "events",
+                "--follow",
+                "--recent",
+                "0",
+                "--process",
+                "curl",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("nexwarden events --follow")?,
+    );
+    let stdout = follow.0.stdout.take().context("events stdout")?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + T;
+    let mut other = 0;
+    let ev = 'found: loop {
+        // The subscription is made asynchronously: retry until the connect arrives.
+        let _ = Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-m", "2", "http://1.1.1.1"])
+            .status();
+        while let Ok(line) = rx.recv_timeout(Duration::from_secs(1)) {
+            let ev: Value = serde_json::from_str(&line)?;
+            ensure!(
+                ev["exe"].as_str().is_some_and(|e| e.contains("curl")),
+                "--process curl let through: {line}"
+            );
+            if ev["remote"] == "1.1.1.1:80" {
+                break 'found ev;
+            }
+            other += 1; // curl's socket creation events
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no live connect event from `nexwarden events --follow` ({other} other events)"
+        );
+    };
+    drop(follow);
+    println!(
+        "ok  events --follow streamed the live connection: {} -> {} ({})",
+        ev["exe"], ev["remote"], ev["verdict"]
+    );
+
+    let log = std::fs::read_to_string(format!("{DIR}/state/audit.log"))?;
+    let calls: Vec<(String, String)> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| {
+            (
+                v["call"].as_str().unwrap_or_default().to_owned(),
+                v["result"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let want = [
+        ("ApplyPolicy", "ok"),
+        ("ApplyPolicy", "ok"),
+        ("RollbackPolicy", "ok"),
+        ("RollbackPolicy", "denied"),
+        ("SetMode", "ok"),
+        ("SetMode", "ok"),
+    ];
+    ensure!(
+        calls == want.map(|(a, b)| (a.to_owned(), b.to_owned())),
+        "audit log:\n{log}"
+    );
+    println!(
+        "ok  audit log: {} entries ({})",
+        calls.len(),
+        calls
+            .iter()
+            .map(|(c, r)| format!("{c}={r}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
 }
 
 fn open<T>(name: &str, f: impl FnOnce(Map) -> Result<T, aya::maps::MapError>) -> anyhow::Result<T> {

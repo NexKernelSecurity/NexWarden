@@ -18,6 +18,9 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# matchit (tonic's request router, via axum) is "MIT AND BSD-3-Clause"; BSD-3-Clause is
+# permissive and Apache-2.0 compatible. Allowed for this crate only.
+exceptions = [{ allow = ["BSD-3-Clause"], crate = "matchit" }]
 
 [bans]
 multiple-versions = "warn"

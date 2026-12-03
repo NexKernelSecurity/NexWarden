@@ -226,7 +226,12 @@ impl Kernel {
         Ok(Some(link))
     }
 
-    /// Takes a map out of the object.
+    /// Programs attached so far.
+    pub fn attached(&self) -> Vec<String> {
+        self.attached.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    /// Takes a map out of the loaded object.
     pub fn take_map(&mut self, name: &str) -> anyhow::Result<aya::maps::Map> {
         self.ebpf
             .take_map(name)

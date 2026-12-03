@@ -90,6 +90,12 @@ pub fn required(v: (u32, u32)) -> Vec<Need> {
         true,
     );
     n.push(Need {
+        cap: Capability::CAP_CHOWN,
+        why: "give the API socket to the nexwarden group (read-only CLI access for its members); optional",
+        at_runtime: false,
+        optional: true,
+    });
+    n.push(Need {
         cap: Capability::CAP_NET_RAW,
         why: "open the AF_PACKET socket that learns DNS answers (dns.sniff); optional",
         at_runtime: false,
@@ -146,6 +152,66 @@ pub fn raise_memlock() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Kernel features, as (name, available, detail), for `nexwarden status`.
+/// `root` is the host root (`enrich.host_root`).
+pub fn features(
+    v: (u32, u32),
+    root: &std::path::Path,
+    host_pid_ns: bool,
+    dns_sniffer: bool,
+) -> Vec<(String, bool, String)> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let lsm = std::fs::read_to_string(at("/sys/kernel/security/lsm")).unwrap_or_default();
+    let ver =
+        |min: (u32, u32), what: &str| (v >= min, format!("{what} (Linux {}.{}+)", min.0, min.1));
+    let mut f: Vec<(&str, (bool, String))> = vec![
+        (
+            "btf",
+            (
+                at("/sys/kernel/btf/vmlinux").exists(),
+                "/sys/kernel/btf/vmlinux (CONFIG_DEBUG_INFO_BTF)".into(),
+            ),
+        ),
+        (
+            "cgroup_v2",
+            (
+                at("/sys/fs/cgroup/cgroup.controllers").exists(),
+                "unified hierarchy at /sys/fs/cgroup".into(),
+            ),
+        ),
+        ("ring_buffer", ver((5, 8), "BPF ring buffer")),
+        (
+            "bpf_lsm",
+            (
+                lsm.split(',').any(|l| l.trim() == "bpf"),
+                "BPF LSM (boot with lsm=...,bpf); not used yet".into(),
+            ),
+        ),
+        ("bpf_loop", ver((5, 17), "bpf_loop helper")),
+        ("ima_file_hash", ver((5, 18), "in-kernel binary hash")),
+        ("user_ringbuf", ver((6, 1), "user ring buffer")),
+        ("tcx", ver((6, 6), "link-based TC attach")),
+        ("bpf_token", ver((6, 9), "delegated BPF loading")),
+    ];
+    f.push((
+        "host_pid_namespace",
+        (
+            host_pid_ns,
+            "/proc is the host's: full process enrichment".into(),
+        ),
+    ));
+    f.push((
+        "dns_sniffer",
+        (
+            dns_sniffer,
+            "per-process DNS learning (dns.sniff, CAP_NET_RAW)".into(),
+        ),
+    ));
+    f.into_iter()
+        .map(|(n, (a, d))| (n.to_owned(), a, d))
+        .collect()
 }
 
 /// sd_notify(3) without libsystemd: datagrams to `$NOTIFY_SOCKET`.
@@ -218,6 +284,7 @@ mod tests {
                 "CAP_NET_ADMIN",
                 "CAP_SYS_PTRACE",
                 "CAP_DAC_READ_SEARCH",
+                "CAP_CHOWN",
                 "CAP_NET_RAW"
             ]
         );

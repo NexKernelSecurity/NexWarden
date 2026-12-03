@@ -334,6 +334,25 @@ impl Default for Learn {
     }
 }
 
+/// File holding the mode set with `nexwarden mode` (takes precedence over
+/// `agent.mode` and `--mode` until `nexwarden mode --reset`).
+pub fn mode_override_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("mode")
+}
+
+/// The mode set with `nexwarden mode`, if any.
+pub fn read_mode_override(state_dir: &Path) -> Option<Mode> {
+    match std::fs::read_to_string(mode_override_path(state_dir))
+        .ok()?
+        .trim()
+    {
+        "learn" => Some(Mode::Learn),
+        "audit" => Some(Mode::Audit),
+        "enforce" => Some(Mode::Enforce),
+        _ => None,
+    }
+}
+
 impl Config {
     /// Reads and validates `path`; a missing file yields the defaults (`false`).
     pub fn load(path: &Path) -> anyhow::Result<(Self, bool)> {

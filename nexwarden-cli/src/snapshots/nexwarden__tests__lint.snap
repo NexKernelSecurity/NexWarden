@@ -1,0 +1,7 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(none, &[\"policy\", \"lint\", p_s]).await.replace(p_s, \"policy.yaml\")"
+---
+exit: 6
+policy.yaml: warning: rule "ntp": permission #1 allows any IPv4 address (0.0.0.0/0)
+policy.yaml: 1 findings, 1 warnings

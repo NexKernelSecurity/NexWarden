@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"flows\", \"--identity\", \"nginx\"]).await"
+---
+exit: 1
+error: nexwardend: no identity matches "nginx"

@@ -15,6 +15,7 @@
 //! watchdog, periodic metrics and the kernel programs' lifetime.
 
 mod api;
+mod audit;
 mod cache;
 mod config;
 mod dns;
@@ -28,6 +29,7 @@ mod pipeline;
 mod policy;
 mod store;
 mod tracefs;
+mod versions;
 
 use std::{
     path::PathBuf,
@@ -110,6 +112,10 @@ impl Args {
         }
         if self.stdout_events {
             c.sink.stdout_events = true;
+        }
+        // `nexwarden mode` persists an explicit operator choice; it wins.
+        if let Some(m) = config::read_mode_override(&c.agent.state_dir) {
+            c.agent.mode = m;
         }
         c.validate()?;
         Ok((c, found))
@@ -195,6 +201,7 @@ async fn run(
     ops::check_caps(&needs)?;
     // The DNS sniffer needs CAP_NET_RAW only to open its socket, so it is opened
     // before capabilities are dropped; without it, dns: rules still resolve.
+    let started = std::time::Instant::now();
     let sniffer = if cfg.dns.sniff {
         match dns::open_sniffer() {
             Ok(fd) => Some(fd),
@@ -218,6 +225,10 @@ async fn run(
     let mut k = kernel::Kernel::load(&cfg)?;
     k.pin_maps(&cfg.agent.pin_dir)?;
     k.attach(&cfg)?;
+    // Bound before capabilities are dropped: giving it to the group needs CAP_CHOWN.
+    let api_group = api::group_gid(std::path::Path::new("/etc/group"), nexwarden_api::GROUP);
+    let api_listener = api::bind(&cfg.api.socket, api_group)
+        .with_context(|| format!("API socket {}", cfg.api.socket.display()))?;
     let dropped = ops::drop_caps(&needs).context("dropping capabilities")?;
     info!(kernel = %format!("{}.{}", kv.0, kv.1), dropped = ?dropped, kept = ?needs.iter().filter(|n| n.at_runtime).map(|n| n.cap).collect::<Vec<_>>(), "capabilities reduced to the runtime set");
 
@@ -230,6 +241,7 @@ async fn run(
         .context("registering ring buffer fd")?;
     let maps = kernel::AyaMaps::take(&mut k)?;
 
+    let programs = k.attached();
     let trusted = enrich::procfs::is_host_pid_ns(&cfg.enrich.host_root);
     if !trusted {
         warn!(host_root = %cfg.enrich.host_root.display(), "this procfs is not the host PID namespace: event pids would not match it, so /proc enrichment is off and records are partial");
@@ -251,19 +263,44 @@ async fn run(
         cfg.dns.max_ttl_secs,
         dns_tx.clone(),
     )?;
+    let sniffing = sniffer.is_some();
     if let Some(fd) = sniffer {
         dns::spawn_sniffer(fd, dns_tx)?;
         info!("learning DNS answers from responses on the wire");
     }
-    let engine = policy::Engine::new(&cfg, &nameservers, policy_names);
+    let versions = Arc::new(versions::Versions::open(&cfg.agent.state_dir)?);
+    let engine =
+        policy::Engine::new(&cfg, &nameservers, policy_names).with_versions(Arc::clone(&versions));
+    let (cmd_tx, cmd_rx) = sync_channel::<api::Command>(16);
+    let (live_tx, _) = tokio::sync::broadcast::channel(1024);
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<()>(4);
     let api_shared = api::Shared {
         store: store.reader(),
         policy: Arc::clone(&engine.status),
         metrics: Arc::clone(&metrics),
         cfg: cfg_rx.clone(),
+        versions,
+        audit: {
+            let a = audit::Audit::new(&cfg.agent.state_dir);
+            info!(path = %a.path().display(), "audit log for mutating API calls");
+            Arc::new(a)
+        },
+        commands: cmd_tx,
+        reload: reload_tx,
+        events: live_tx.clone(),
+        info: api::Info {
+            started: Some(started),
+            release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            features: ops::features(kv, &cfg.enrich.host_root, trusted, sniffing),
+            programs,
+        },
+        group: api_group,
+        admin_uid: 0,
     };
-    api::serve(&cfg.api.socket, api_shared)
-        .with_context(|| format!("API socket {}", cfg.api.socket.display()))?;
+    api::serve(api_listener, api_shared)?;
 
     let pipeline = {
         let enricher = enrich::Enricher::new(&cfg.enrich, trusted);
@@ -281,7 +318,8 @@ async fn run(
             engine,
         )
         .with_agent_pid(agent_pid)
-        .with_dns(dns_rx);
+        .with_dns(dns_rx)
+        .with_api(cmd_rx, live_tx);
         let (hb, scan) = (Arc::clone(&heartbeat), cfg.enrich.startup_scan);
         std::thread::Builder::new()
             .name("pipeline".into())
@@ -318,38 +356,9 @@ async fn run(
         tokio::select! {
             r = tokio::signal::ctrl_c() => { r?; info!("SIGINT"); break; }
             _ = term.recv() => { info!("SIGTERM"); break; }
-            _ = hup.recv() => {
-                notifier.notify(&format!("RELOADING=1\nMONOTONIC_USEC={}", events::monotonic_ns() / 1000));
-                match args.config() {
-                    Err(e) => error!("reload rejected, keeping the running config: {e:#}"),
-                    Ok((new, _)) => {
-                        let cold = cfg.restart_required(&new);
-                        if !cold.is_empty() {
-                            warn!(settings = ?cold, "these settings need a restart; keeping their old values");
-                        }
-                        let mut applied = new.clone();
-                        applied.agent.clone_from(&cfg.agent);
-                        applied.agent.mode = new.agent.mode;
-                        applied.agent.unknown_action = new.agent.unknown_action;
-                        applied.agent.metrics_interval_secs = new.agent.metrics_interval_secs;
-                        applied.enrich.host_root.clone_from(&cfg.enrich.host_root);
-                        applied.enrich.process_cache_entries = cfg.enrich.process_cache_entries;
-                        applied.enrich.hash_cache_entries = cfg.enrich.hash_cache_entries;
-                        applied.log.format = cfg.log.format;
-                        applied.dns.sniff = cfg.dns.sniff;
-                        applied.dns.resolv_conf.clone_from(&cfg.dns.resolv_conf);
-                        applied.api.clone_from(&cfg.api);
-                        // The pipeline writes MODE and re-reads the policy file.
-                        if let Err(e) = log.reload(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&applied.log.level))) {
-                            error!("log level reload failed: {e}");
-                        }
-                        cfg = applied;
-                        let _ = cfg_tx.send(Arc::new(cfg.clone()));
-                        info!(mode = ?cfg.agent.mode, unknown_action = ?cfg.agent.unknown_action, "configuration reloaded");
-                    }
-                }
-                notifier.notify("READY=1");
-            }
+            _ = hup.recv() => reload_config(args, &mut cfg, log, &cfg_tx, notifier),
+            // `nexwarden mode` wrote the persisted override.
+            Some(()) = reload_rx.recv() => reload_config(args, &mut cfg, log, &cfg_tx, notifier),
             _ = wd_tick.tick(), if watchdog.is_some() => {
                 let age = Duration::from_nanos(events::monotonic_ns().saturating_sub(heartbeat.load(Relaxed)));
                 if age < watchdog.unwrap_or_default() * 2 && !reader.is_finished() {
@@ -388,6 +397,53 @@ async fn run(
     info!(metrics = %metrics.snapshot(), "final metrics");
     k.shutdown(&cfg);
     Ok(())
+}
+
+/// Re-reads the configuration (SIGHUP, or a mode change through the API) and
+/// hands the reloadable part to the pipeline, which writes MODE and re-reads the
+/// policy.
+fn reload_config(
+    args: &Args,
+    cfg: &mut Config,
+    log: &LogHandle,
+    cfg_tx: &watch::Sender<Arc<Config>>,
+    notifier: &ops::Notifier,
+) {
+    notifier.notify(&format!(
+        "RELOADING=1\nMONOTONIC_USEC={}",
+        events::monotonic_ns() / 1000
+    ));
+    match args.config() {
+        Err(e) => error!("reload rejected, keeping the running config: {e:#}"),
+        Ok((new, _)) => {
+            let cold = cfg.restart_required(&new);
+            if !cold.is_empty() {
+                warn!(settings = ?cold, "these settings need a restart; keeping their old values");
+            }
+            let mut applied = new.clone();
+            applied.agent.clone_from(&cfg.agent);
+            applied.agent.mode = new.agent.mode;
+            applied.agent.unknown_action = new.agent.unknown_action;
+            applied.agent.metrics_interval_secs = new.agent.metrics_interval_secs;
+            applied.enrich.host_root.clone_from(&cfg.enrich.host_root);
+            applied.enrich.process_cache_entries = cfg.enrich.process_cache_entries;
+            applied.enrich.hash_cache_entries = cfg.enrich.hash_cache_entries;
+            applied.log.format = cfg.log.format;
+            applied.dns.sniff = cfg.dns.sniff;
+            applied.dns.resolv_conf.clone_from(&cfg.dns.resolv_conf);
+            applied.api.clone_from(&cfg.api);
+            if let Err(e) = log.reload(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new(&applied.log.level)),
+            ) {
+                error!("log level reload failed: {e}");
+            }
+            *cfg = applied;
+            let _ = cfg_tx.send(Arc::new(cfg.clone()));
+            info!(mode = ?cfg.agent.mode, unknown_action = ?cfg.agent.unknown_action, "configuration reloaded");
+        }
+    }
+    notifier.notify("READY=1");
 }
 
 fn kernel_drops(drops: &PerCpuArray<MapData, u64>) -> u64 {

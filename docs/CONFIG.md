@@ -72,7 +72,7 @@ min_ttl_secs = 30                           # answers are kept at least this lon
 max_ttl_secs = 3600                         # policy names are re-resolved at least this often
 
 [api]
-socket = "/run/nexwarden/api.sock"          # restart; local socket for the nexwarden CLI (0600)
+socket = "/run/nexwarden/api.sock"          # restart; gRPC socket for the nexwarden CLI (0660 root:nexwarden)
 
 [learn]
 window_days = 7                             # default window of `policy generate` and `policy diff`

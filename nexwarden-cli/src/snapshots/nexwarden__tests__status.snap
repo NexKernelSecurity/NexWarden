@@ -1,0 +1,16 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"status\"]).await"
+---
+exit: 0
+nexwardend 0.1.0, up 1d 2h 3m 4s
+Mode:       enforce (from nexwarden mode), unknown processes: allow
+Policy:     plant-a (version 3: /var/lib/nexwarden/policies/3.yaml), generation 9, 214 kernel entries, 6 identities covered
+            DNS addresses: 4 resolved by the agent, 2 learned per process
+Event loss: 0 in the kernel ring buffer, 12 in the pipeline (48210 events read)
+Programs:   3 attached: nw_exec, nw_connect4, nw_recvmsg4
+Kernel:     5.15.0-203-generic
+
+FEATURE  AVAILABLE  DETAIL
+btf      yes        /sys/kernel/btf/vmlinux
+bpf_lsm  no         BPF LSM (boot with lsm=...,bpf)

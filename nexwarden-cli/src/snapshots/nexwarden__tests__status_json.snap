@@ -1,0 +1,51 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"--json\", \"status\"]).await"
+---
+exit: 0
+{
+  "version": "0.1.0",
+  "mode": "enforce",
+  "mode_source": "nexwarden mode",
+  "unknown_action": "allow",
+  "uptime_secs": 93784,
+  "kernel": {
+    "release": "5.15.0-203-generic",
+    "features": [
+      {
+        "name": "btf",
+        "available": true,
+        "detail": "/sys/kernel/btf/vmlinux"
+      },
+      {
+        "name": "bpf_lsm",
+        "available": false,
+        "detail": "BPF LSM (boot with lsm=...,bpf)"
+      }
+    ]
+  },
+  "programs": [
+    "nw_exec",
+    "nw_connect4",
+    "nw_recvmsg4"
+  ],
+  "loss": {
+    "kernel_dropped": 0,
+    "channel_dropped": 12,
+    "events_read": 48210
+  },
+  "policy": {
+    "name": "plant-a",
+    "version": 3,
+    "source": "/var/lib/nexwarden/policies/3.yaml",
+    "generation": 9,
+    "entries": 214,
+    "covered": 6,
+    "dns_resolved": 4,
+    "dns_learned": 2,
+    "error": ""
+  },
+  "metrics": {
+    "events_read": 48210
+  }
+}

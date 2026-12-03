@@ -11,6 +11,7 @@
 | `CAP_NET_ADMIN` | Loading `cgroup/sock_addr` and `cgroup/sock_create` programs and linking them to the root cgroup. | no |
 | `CAP_SYS_PTRACE` | Reading `/proc/<pid>/exe` of processes owned by other users or holding capabilities the agent lacks. The kernel applies a ptrace-read check to that link. Opening it to hash the running binary goes through the same check. | yes |
 | `CAP_DAC_READ_SEARCH` | Hashing binaries the agent's uid cannot read (for example `0700` programs owned by service users), and reading container runtime state (`/var/lib/docker`, `/run/containerd`) on hosts that restrict it. | yes |
+| `CAP_CHOWN` (optional) | Giving the API socket to the `nexwarden` group, so its members can use the read-only CLI commands. Only needed at start. Without it the socket stays root-only. | no |
 | `CAP_NET_RAW` (optional) | Opening the AF_PACKET socket that learns DNS answers for `dns:` rules (`dns.sniff`). It's only needed to create the socket. Without it the agent starts anyway and `dns:` rules rely on its own lookups. | no |
 
 So the runtime set is `CAP_BPF`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. The startup log line `capabilities reduced to the runtime set` lists what was dropped.

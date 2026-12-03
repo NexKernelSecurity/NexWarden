@@ -6,6 +6,18 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- Control plane (docs/CLI.md):
+  - **API:** gRPC `nexwarden.v1` (new crate `nexwarden-api`, tonic, `.proto` compiled by protox) on `api.socket`, `0660 root:nexwarden`. Calls are authorised by peer credentials: read-only for root and the `nexwarden` group, mutating for root only. Every mutating call is appended to `<state_dir>/audit.log`, including denied and failed ones.
+  - **Policy versions:** `policy apply` stores self-contained versions in `<state_dir>/policies` and keeps the last 10; `policy rollback` returns to the previous one (or `--to V`); a failed install switches back. `policy list` shows them.
+  - **Mode:** `nexwarden mode learn|audit|enforce [--dry-run]` persists the choice in `<state_dir>/mode` (it wins over the config file until `--reset`); for enforce it shows recent traffic the policy would block.
+  - **CLI:** `status` (mode, kernel features, programs, event loss, uptime, policy), `events [--follow] [--process] [--verdict]`, `procs`, `flows --identity`, `policy lint`, `doctor` (kernel, BTF, cgroup v2, BPF LSM, capabilities, clock, disk, agent, with fixes). Human tables, `--json`/`--yaml` everywhere, colour only on a terminal, documented exit codes. Shell completions and man pages are generated at build time.
+  - **Tests:** CLI snapshot tests (insta) against a mock API server; API tests over a real socket (apply, rollback, read/write authorisation, audit); an `integration-test` phase for apply -> apply -> rollback, the group's read-only access, root-only mutations, mode and the audit log.
+- Packaging: `CAP_CHOWN` (start-up only) in the unit's bounding set, `RuntimeDirectoryMode=0755`, and `packaging/nexwarden.sysusers.conf` for the `nexwarden` group.
+
+### Changed
+
+- The JSON-lines API socket is replaced by the gRPC API. `policy diff` now exits 6 (not 2) when something would be blocked: 2 is reserved for usage errors.
+
 - Policies (`nexwarden-policy`, docs/POLICY.md):
   - **Format:** YAML `nexwarden/v1` with process selectors (exe/unit/image globs, sha256, user), permissions (direction, protocol, CIDR or DNS name, ports and ranges) and `include` of rule packs.
   - **Validation:** strict parsing with `file:line:column` errors, a JSON Schema generated from the Rust types, and a lint pass (any-address allows, shadowed and overlapping rules).

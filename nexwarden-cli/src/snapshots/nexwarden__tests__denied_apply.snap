@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"policy\", \"apply\", p]).await"
+---
+exit: 4
+error: nexwardend: permission denied: this call changes the agent: root only

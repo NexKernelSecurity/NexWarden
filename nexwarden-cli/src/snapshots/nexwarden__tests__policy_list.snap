@@ -1,0 +1,10 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"policy\", \"list\"]).await"
+---
+exit: 0
+VERSION  NAME     RULES  APPLIED               BY    SOURCE                       SHA256
+3 *      plant-a  3      2026-11-30T00:56:20Z  root  /etc/nexwarden/plant-a.yaml  000000000000
+2        plant-a  3      2026-11-30T00:55:20Z  root  /etc/nexwarden/plant-a.yaml  000000000000
+1        learned  3      2026-11-30T00:54:20Z  root  /etc/nexwarden/learned.yaml  000000000000
+* = in use

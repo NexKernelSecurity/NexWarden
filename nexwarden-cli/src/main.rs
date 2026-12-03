@@ -1,211 +1,671 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 NEXKERNEL
 
-//! `nexwarden`: operator CLI.
-//!
-//! ```text
-//! nexwarden policy validate policy.yaml     parse + lint (exit 1 on errors)
-//! nexwarden policy schema [--pack]          JSON Schema of policy / rule pack files
-//! nexwarden policy generate [-o FILE]       policy from observed traffic (agent API)
-//! nexwarden policy diff policy.yaml         what it would block, from observed traffic
-//! nexwarden status                          mode, installed policy, metrics
-//! ```
-//!
-//! `generate`, `diff` and `status` ask the running nexwardend over its unix socket.
+//! `nexwarden`: operator CLI for nexwardend (gRPC `nexwarden.v1` over the agent's
+//! unix socket). Commands are defined in `cli.rs`; exit codes in [`exit`] and
+//! docs/CLI.md.
 
-use std::{
-    io::{BufRead as _, BufReader, Write as _},
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+mod cli;
+mod doctor;
+mod output;
+#[cfg(test)]
+mod tests;
 
-use anyhow::{Context as _, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use std::{io::Write, path::Path, process::ExitCode};
+
+use clap::Parser as _;
+use cli::{Cli, Cmd, DefaultArg, ModeArg, PolicyCmd, VerdictArg};
+use nexwarden_api::v1::{self as pb, agent_client::AgentClient};
 use nexwarden_policy::{
     diff::diff,
-    generate::{Options, generate, rfc3339},
+    generate::{Options, generate},
     lint::{Level, lint},
-    model::DefaultAction,
+    model::{ApiVersion, DefaultAction, PolicyFile, PolicyKind},
     net::{Direction, Protocol},
     observed::Observed,
 };
-use serde_json::{Value, json};
+use output::{Format, Out, Style, duration, time};
+use serde_json::json;
+use tonic::{Code, Status, transport::Channel};
+
+/// Exit codes (docs/CLI.md).
+pub mod exit {
+    /// Success.
+    pub const OK: u8 = 0;
+    /// Any other error.
+    pub const ERROR: u8 = 1;
+    /// Bad command line (clap).
+    pub const USAGE: u8 = 2;
+    /// nexwardend not reachable.
+    pub const UNREACHABLE: u8 = 3;
+    /// Not allowed (socket permissions or the agent's authorisation).
+    pub const DENIED: u8 = 4;
+    /// Invalid policy or argument.
+    pub const INVALID: u8 = 5;
+    /// The command worked and found something: diff would block, lint warnings,
+    /// doctor failures, a mode dry run that would block traffic.
+    pub const FINDINGS: u8 = 6;
+}
 
 const DAY_MS: u64 = 86_400_000;
 
-/// NexWarden operator CLI.
-#[derive(Parser)]
-#[command(version, about)]
-struct Cli {
-    /// nexwardend API socket.
-    #[arg(long, global = true, default_value = "/run/nexwarden/api.sock")]
-    socket: PathBuf,
-    #[command(subcommand)]
-    cmd: Cmd,
+/// An error with its exit code.
+#[derive(Debug)]
+pub struct Fail {
+    /// Exit code.
+    pub code: u8,
+    /// Message.
+    pub msg: String,
 }
 
-#[derive(Subcommand)]
-enum Cmd {
-    /// Policy files.
-    #[command(subcommand)]
-    Policy(PolicyCmd),
-    /// Mode, installed policy and agent metrics.
-    Status,
+impl Fail {
+    fn new(code: u8, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            msg: msg.into(),
+        }
+    }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Default {
-    Allow,
-    Audit,
-    Deny,
+impl From<anyhow::Error> for Fail {
+    fn from(e: anyhow::Error) -> Self {
+        Self::new(exit::ERROR, format!("{e:#}"))
+    }
 }
 
-#[derive(Subcommand)]
-enum PolicyCmd {
-    /// Parse a policy (and its includes) and run the lint pass.
-    Validate {
-        /// Policy file.
-        file: PathBuf,
-    },
-    /// Print the JSON Schema of the policy format.
-    Schema {
-        /// Schema of rule pack files instead.
-        #[arg(long)]
-        pack: bool,
-    },
-    /// Generate a policy from the traffic the agent observed.
-    Generate {
-        /// Use flows seen in the last N days (default: the agent's learn.window_days).
-        #[arg(long)]
-        since_days: Option<u32>,
-        /// metadata.name.
-        #[arg(long, default_value = "learned")]
-        name: String,
-        /// Hosts of one /24 (or /64) that collapse into the prefix.
-        #[arg(long, default_value_t = 4)]
-        collapse: usize,
-        /// Put each binary's sha256 into its selector (upgrades then need a new policy).
-        #[arg(long)]
-        pin_sha256: bool,
-        /// defaultAction for processes the policy does not select.
-        #[arg(long, value_enum, default_value_t = Default::Deny)]
-        default_action: Default,
-        /// Write here instead of stdout.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-    },
-    /// Show what a policy would block, replaying recently observed traffic.
-    /// Exits 2 when something would be blocked.
-    Diff {
-        /// Policy file.
-        file: PathBuf,
-        /// Replay flows seen in the last N days (default: the agent's learn.window_days).
-        #[arg(long)]
-        days: Option<u32>,
-        /// Lines to print per section.
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Self::new(exit::ERROR, e.to_string())
+    }
 }
 
-fn api(socket: &Path, req: &Value) -> anyhow::Result<Value> {
-    let mut s = UnixStream::connect(socket).with_context(|| {
-        format!(
-            "connecting to nexwardend at {} (is it running? are you root?)",
-            socket.display()
+impl From<serde_json::Error> for Fail {
+    fn from(e: serde_json::Error) -> Self {
+        Self::new(exit::ERROR, e.to_string())
+    }
+}
+
+/// An API error as a CLI failure.
+fn status(e: Status) -> Fail {
+    let code = match e.code() {
+        Code::PermissionDenied | Code::Unauthenticated => exit::DENIED,
+        Code::InvalidArgument => exit::INVALID,
+        Code::Unavailable => exit::UNREACHABLE,
+        _ => exit::ERROR,
+    };
+    let what = match code {
+        exit::DENIED => "permission denied: ",
+        _ => "",
+    };
+    Fail::new(code, format!("nexwardend: {what}{}", e.message()))
+}
+
+type R<T> = Result<T, Fail>;
+
+async fn client(socket: &Path) -> R<AgentClient<Channel>> {
+    nexwarden_api::connect(socket).await.map_err(|e| {
+        let mut src: Option<&dyn std::error::Error> = Some(&e);
+        while let Some(s) = src {
+            if let Some(io) = s.downcast_ref::<std::io::Error>()
+                && io.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return Fail::new(
+                    exit::DENIED,
+                    format!(
+                        "permission denied on {}: root or the nexwarden group is needed",
+                        socket.display()
+                    ),
+                );
+            }
+            src = s.source();
+        }
+        Fail::new(
+            exit::UNREACHABLE,
+            format!(
+                "cannot reach nexwardend at {} (is it running?)",
+                socket.display()
+            ),
         )
-    })?;
-    writeln!(s, "{req}")?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(&line).context("bad answer from nexwardend")?;
-    if v["ok"] != json!(true) {
-        bail!(
-            "nexwardend: {}",
-            v["error"].as_str().unwrap_or("unknown error")
-        );
-    }
-    Ok(v["data"].clone())
-}
-
-fn export(socket: &Path, days: Option<u32>) -> anyhow::Result<Observed> {
-    let mut req = json!({ "cmd": "export" });
-    if let Some(d) = days {
-        req["since_days"] = d.into();
-    }
-    Ok(serde_json::from_value(api(socket, &req)?)?)
-}
-
-fn row(out: &mut impl std::io::Write, c: [&str; 8]) -> std::io::Result<()> {
-    writeln!(
-        out,
-        "  {:>8}  {:<20}  {:<32} {:<10} {:<4} {:<6} {:<28} {}",
-        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
-    )
+    })
 }
 
 fn proto_name(p: u8) -> String {
     Protocol::from_number(p).map_or_else(|| p.to_string(), |p| format!("{p:?}").to_lowercase())
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    let mut out = std::io::stdout().lock();
+fn level_style(_: usize, s: &str) -> Option<Style> {
+    match s {
+        "fail" => Some(Style::Red),
+        "warn" => Some(Style::Yellow),
+        "ok" => Some(Style::Green),
+        _ => None,
+    }
+}
+
+fn blocked_rows(lines: &[pb::BlockedFlow]) -> Vec<Vec<String>> {
+    lines
+        .iter()
+        .map(|l| {
+            let peer = if l.name.is_empty() {
+                l.peer.clone()
+            } else {
+                format!("{} ({})", l.peer, l.name)
+            };
+            vec![
+                l.count.to_string(),
+                time(l.last_ms),
+                l.exe.clone(),
+                if l.user.is_empty() {
+                    "-".into()
+                } else {
+                    l.user.clone()
+                },
+                l.direction.clone(),
+                l.protocol.clone(),
+                peer,
+                l.port.to_string(),
+            ]
+        })
+        .collect()
+}
+
+const BLOCKED_HEAD: [&str; 8] = [
+    "CONNS",
+    "LAST SEEN",
+    "EXECUTABLE",
+    "USER",
+    "DIR",
+    "PROTO",
+    "PEER",
+    "PORT",
+];
+
+/// A loaded policy as one file (includes resolved), for `policy apply`.
+fn flatten(p: &nexwarden_policy::Policy) -> R<String> {
+    let f = PolicyFile {
+        api_version: ApiVersion::V1,
+        kind: PolicyKind::Policy,
+        metadata: p.metadata.clone(),
+        default_action: p.default_action,
+        include: Vec::new(),
+        rules: p.rules.clone(),
+    };
+    serde_yaml_ng::to_string(&f).map_err(|e| Fail::new(exit::ERROR, e.to_string()))
+}
+
+fn load_policy(file: &Path) -> R<nexwarden_policy::Policy> {
+    nexwarden_policy::load(file).map_err(|e| Fail::new(exit::INVALID, e.to_string()))
+}
+
+async fn export(socket: &Path, days: Option<u32>) -> R<Observed> {
+    let r = client(socket)
+        .await?
+        .export(pb::ExportRequest {
+            since_days: days.unwrap_or(0),
+        })
+        .await
+        .map_err(status)?;
+    Ok(serde_json::from_str(&r.into_inner().observed_json)?)
+}
+
+/// Runs a command, writing to `w`. Returns the exit code.
+pub async fn run(cli: Cli, w: &mut dyn Write, color: bool) -> R<u8> {
+    let format = if cli.json {
+        Format::Json
+    } else if cli.yaml {
+        Format::Yaml
+    } else {
+        Format::Human
+    };
+    let mut o = Out { w, format, color };
+    let socket = cli.socket.as_path();
     match cli.cmd {
         Cmd::Status => {
+            let s = client(socket)
+                .await?
+                .status(pb::StatusRequest {})
+                .await
+                .map_err(status)?
+                .into_inner();
+            if o.structured(&s)? {
+                return Ok(exit::OK);
+            }
+            let mode = match s.mode.as_str() {
+                "enforce" => o.paint("enforce", Style::Red),
+                m => m.to_owned(),
+            };
             writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&api(&cli.socket, &json!({ "cmd": "status" }))?)?
+                o.w,
+                "nexwardend {}, up {}",
+                s.version,
+                duration(s.uptime_secs)
             )?;
+            writeln!(
+                o.w,
+                "Mode:       {mode} (from {}), unknown processes: {}",
+                s.mode_source, s.unknown_action
+            )?;
+            if let Some(p) = &s.policy {
+                if p.name.is_empty() {
+                    writeln!(o.w, "Policy:     none (every process allowed)")?;
+                } else {
+                    let version = if p.version == 0 {
+                        "config file".to_owned()
+                    } else {
+                        format!("version {}", p.version)
+                    };
+                    writeln!(
+                        o.w,
+                        "Policy:     {} ({version}: {}), generation {}, {} kernel entries, {} identities covered",
+                        p.name, p.source, p.generation, p.entries, p.covered
+                    )?;
+                    writeln!(
+                        o.w,
+                        "            DNS addresses: {} resolved by the agent, {} learned per process",
+                        p.dns_resolved, p.dns_learned
+                    )?;
+                }
+                if !p.error.is_empty() {
+                    writeln!(
+                        o.w,
+                        "            {}",
+                        o.paint(&format!("last error: {}", p.error), Style::Red)
+                    )?;
+                }
+            }
+            if let Some(l) = &s.loss {
+                let lost = l.kernel_dropped + l.channel_dropped;
+                let text = format!(
+                    "Event loss: {} in the kernel ring buffer, {} in the pipeline ({} events read)",
+                    l.kernel_dropped, l.channel_dropped, l.events_read
+                );
+                writeln!(
+                    o.w,
+                    "{}",
+                    if lost > 0 {
+                        o.paint(&text, Style::Yellow)
+                    } else {
+                        text
+                    }
+                )?;
+            }
+            writeln!(
+                o.w,
+                "Programs:   {} attached: {}",
+                s.programs.len(),
+                s.programs.join(", ")
+            )?;
+            if let Some(k) = &s.kernel {
+                writeln!(o.w, "Kernel:     {}", k.release)?;
+                let rows: Vec<Vec<String>> = k
+                    .features
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            f.name.clone(),
+                            if f.available { "yes" } else { "no" }.into(),
+                            f.detail.clone(),
+                        ]
+                    })
+                    .collect();
+                writeln!(o.w)?;
+                o.table(&["FEATURE", "AVAILABLE", "DETAIL"], &rows, |i, s| {
+                    match (i, s) {
+                        (1, "yes") => Some(Style::Green),
+                        (1, _) => Some(Style::Yellow),
+                        _ => None,
+                    }
+                })?;
+            }
         }
-        Cmd::Policy(PolicyCmd::Schema { pack }) => {
+        Cmd::Mode {
+            mode,
+            dry_run,
+            reset,
+        } => {
+            let m = match mode {
+                Some(ModeArg::Learn) => "learn",
+                Some(ModeArg::Audit) => "audit",
+                Some(ModeArg::Enforce) => "enforce",
+                None => "",
+            };
+            let r = client(socket)
+                .await?
+                .set_mode(pb::SetModeRequest {
+                    mode: m.into(),
+                    dry_run,
+                    reset,
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            let blocking = !r.would_block.is_empty();
+            if !o.structured(&r)? {
+                if r.applied {
+                    writeln!(
+                        o.w,
+                        "Mode: {} -> {}",
+                        r.previous,
+                        o.paint(&r.mode, Style::Bold)
+                    )?;
+                } else {
+                    writeln!(
+                        o.w,
+                        "Dry run: the mode would change {} -> {}.",
+                        r.previous, r.mode
+                    )?;
+                }
+                if m == "enforce" {
+                    if blocking {
+                        let title = format!(
+                            "Recently observed traffic the installed policy blocks ({} connections):",
+                            r.would_block_connections
+                        );
+                        writeln!(o.w, "{}", o.paint(&title, Style::Yellow))?;
+                        o.table(&BLOCKED_HEAD, &blocked_rows(&r.would_block), |_, _| None)?;
+                    } else {
+                        writeln!(o.w, "Nothing recently observed would be blocked.")?;
+                    }
+                }
+            }
+            if dry_run && blocking {
+                return Ok(exit::FINDINGS);
+            }
+        }
+        Cmd::Events {
+            follow,
+            process,
+            verdict,
+            recent,
+        } => {
+            let req = pb::EventsRequest {
+                follow,
+                process: process.unwrap_or_default(),
+                verdict: match verdict {
+                    Some(VerdictArg::Allow) => "allow".into(),
+                    Some(VerdictArg::Deny) => "deny".into(),
+                    None => String::new(),
+                },
+                recent,
+            };
+            let mut stream = client(socket)
+                .await?
+                .events(req)
+                .await
+                .map_err(status)?
+                .into_inner();
+            if o.format == Format::Human {
+                let head = format!(
+                    "{:<27} {:<7} {:>7}  {:<32} {:<8} {:<5} {:<40} {}",
+                    "TIME", "VERDICT", "PID", "PROCESS", "DIR", "PROTO", "REMOTE", "FLAGS"
+                );
+                writeln!(o.w, "{}", o.paint(&head, Style::Bold))?;
+            }
+            while let Some(e) = stream.message().await.map_err(status)? {
+                if o.record(&e)? {
+                    o.w.flush()?;
+                    continue;
+                }
+                let process = if e.exe.is_empty() {
+                    e.comm.clone()
+                } else {
+                    e.exe.clone()
+                };
+                let verdict = match e.verdict.as_str() {
+                    "deny" => o.paint(&format!("{:<7}", "deny"), Style::Red),
+                    v => format!("{v:<7}"),
+                };
+                let row = format!(
+                    "{:<27} {verdict} {:>7}  {:<32} {:<8} {:<5} {:<40} {}",
+                    e.time,
+                    e.tgid,
+                    process,
+                    e.direction,
+                    e.protocol,
+                    e.remote,
+                    e.flags.join(",")
+                );
+                writeln!(o.w, "{}", row.trim_end())?;
+                o.w.flush()?;
+            }
+        }
+        Cmd::Procs { since_days } => {
+            let r = client(socket)
+                .await?
+                .procs(pb::ProcsRequest {
+                    since_days: since_days.unwrap_or(0),
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                let rows: Vec<Vec<String>> = r
+                    .identities
+                    .iter()
+                    .map(|i| {
+                        let dash = |s: &str| {
+                            if s.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                s.to_owned()
+                            }
+                        };
+                        vec![
+                            i.id.to_string(),
+                            format!("{}{}", i.exe, if i.partial { " (partial)" } else { "" }),
+                            dash(&i.user),
+                            dash(if i.image.is_empty() {
+                                &i.unit
+                            } else {
+                                &i.image
+                            }),
+                            i.flows.to_string(),
+                            i.connections.to_string(),
+                            time(i.last_seen_ms),
+                        ]
+                    })
+                    .collect();
+                o.table(
+                    &[
+                        "IDENTITY",
+                        "EXECUTABLE",
+                        "USER",
+                        "UNIT/IMAGE",
+                        "FLOWS",
+                        "CONNS",
+                        "LAST SEEN",
+                    ],
+                    &rows,
+                    |_, _| None,
+                )?;
+            }
+        }
+        Cmd::Flows {
+            identity,
+            since_days,
+        } => {
+            let r = client(socket)
+                .await?
+                .flows(pb::FlowsRequest {
+                    identity,
+                    since_days: since_days.unwrap_or(0),
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                let rows: Vec<Vec<String>> = r
+                    .flows
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            f.identity.to_string(),
+                            f.exe.clone(),
+                            f.direction.clone(),
+                            f.protocol.clone(),
+                            if f.name.is_empty() {
+                                f.peer.clone()
+                            } else {
+                                format!("{} ({})", f.peer, f.name)
+                            },
+                            f.port.to_string(),
+                            f.count.to_string(),
+                            time(f.first_ms),
+                            time(f.last_ms),
+                        ]
+                    })
+                    .collect();
+                o.table(
+                    &[
+                        "IDENTITY",
+                        "EXECUTABLE",
+                        "DIR",
+                        "PROTO",
+                        "PEER",
+                        "PORT",
+                        "CONNS",
+                        "FIRST SEEN",
+                        "LAST SEEN",
+                    ],
+                    &rows,
+                    |_, _| None,
+                )?;
+            }
+        }
+        Cmd::Doctor { state_dir, root } => {
+            let mut checks = doctor::run(&root, &state_dir, &doctor::RealSys);
+            // Is the agent itself up? Informational.
+            let agent = match client(socket).await {
+                Ok(mut c) => match c.status(pb::StatusRequest {}).await {
+                    Ok(s) => doctor::Check {
+                        name: "agent",
+                        level: doctor::Level::Ok,
+                        detail: format!("nexwardend running, mode {}", s.get_ref().mode),
+                        fix: String::new(),
+                    },
+                    Err(e) => doctor::Check {
+                        name: "agent",
+                        level: doctor::Level::Warn,
+                        detail: format!("nexwardend answered: {}", e.message()),
+                        fix: "run as root or as a member of the nexwarden group".into(),
+                    },
+                },
+                Err(f) => doctor::Check {
+                    name: "agent",
+                    level: doctor::Level::Warn,
+                    detail: f.msg,
+                    fix: "systemctl start nexwardend".into(),
+                },
+            };
+            checks.push(agent);
+            return print_doctor(&mut o, &checks);
+        }
+        Cmd::Policy(p) => return policy(&mut o, socket, p).await,
+    }
+    Ok(exit::OK)
+}
+
+fn print_doctor(o: &mut Out<'_>, checks: &[doctor::Check]) -> R<u8> {
+    let failed = checks.iter().any(|c| c.level == doctor::Level::Fail);
+    if !o.structured(&checks)? {
+        let rows: Vec<Vec<String>> = checks
+            .iter()
+            .map(|c| {
+                let level = serde_json::to_value(c.level)
+                    .ok()
+                    .and_then(|v| v.as_str().map(Into::into))
+                    .unwrap_or_default();
+                vec![c.name.to_owned(), level, c.detail.clone()]
+            })
+            .collect();
+        o.table(&["CHECK", "RESULT", "DETAIL"], &rows, level_style)?;
+        let fixes: Vec<&doctor::Check> = checks.iter().filter(|c| !c.fix.is_empty()).collect();
+        if !fixes.is_empty() {
+            writeln!(o.w, "\nFixes:")?;
+            for c in fixes {
+                writeln!(o.w, "  {}: {}", c.name, c.fix)?;
+            }
+        }
+    }
+    Ok(if failed { exit::FINDINGS } else { exit::OK })
+}
+
+async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
+    match cmd {
+        PolicyCmd::Schema { pack } => {
             let s = if pack {
                 nexwarden_policy::rule_pack_schema()
             } else {
                 nexwarden_policy::policy_schema()
             };
-            writeln!(out, "{}", serde_json::to_string_pretty(&s)?)?;
-        }
-        Cmd::Policy(PolicyCmd::Validate { file }) => {
-            let p = match nexwarden_policy::load(&file) {
-                Ok(p) => p,
-                Err(e) => {
-                    writeln!(out, "error: {e}")?;
-                    return Ok(ExitCode::from(1));
-                }
-            };
-            let findings = lint(&p);
-            for f in &findings {
-                writeln!(out, "{}: {f}", file.display())?;
+            if !o.structured(&s)? {
+                writeln!(o.w, "{}", serde_json::to_string_pretty(&s)?)?;
             }
+        }
+        PolicyCmd::Validate { file } => {
+            let p = load_policy(&file)?;
+            let warnings = lint(&p)
+                .iter()
+                .filter(|f| f.level == Level::Warning)
+                .count();
+            let v = json!({ "file": file, "valid": true, "name": p.metadata.name, "rules": p.rules.len(), "warnings": warnings });
+            if !o.structured(&v)? {
+                writeln!(
+                    o.w,
+                    "{}: ok, policy {:?}, {} rules, {warnings} lint warnings",
+                    file.display(),
+                    p.metadata.name,
+                    p.rules.len()
+                )?;
+            }
+        }
+        PolicyCmd::Lint { file } => {
+            let p = load_policy(&file)?;
+            let findings = lint(&p);
             let warnings = findings
                 .iter()
                 .filter(|f| f.level == Level::Warning)
                 .count();
-            writeln!(
-                out,
-                "{}: ok, policy {:?}, {} rules, {warnings} warnings",
-                file.display(),
-                p.metadata.name,
-                p.rules.len()
-            )?;
+            let list: Vec<serde_json::Value> = findings
+                .iter()
+                .map(|f| json!({ "level": if f.level == Level::Warning { "warning" } else { "info" }, "message": f.to_string() }))
+                .collect();
+            if !o.structured(&json!({ "file": file, "findings": list }))? {
+                for f in &findings {
+                    let text = format!("{}: {f}", file.display());
+                    let st = if f.level == Level::Warning {
+                        Style::Yellow
+                    } else {
+                        Style::Bold
+                    };
+                    writeln!(o.w, "{}", o.paint(&text, st))?;
+                }
+                writeln!(
+                    o.w,
+                    "{}: {} findings, {warnings} warnings",
+                    file.display(),
+                    findings.len()
+                )?;
+            }
+            if warnings > 0 {
+                return Ok(exit::FINDINGS);
+            }
         }
-        Cmd::Policy(PolicyCmd::Generate {
+        PolicyCmd::Generate {
             since_days,
             name,
             collapse,
             pin_sha256,
             default_action,
             output,
-        }) => {
-            let obs = export(&cli.socket, since_days)?;
+        } => {
+            let obs = export(socket, since_days).await?;
             let since_ms =
                 since_days.map_or(0, |d| obs.now_ms.saturating_sub(u64::from(d) * DAY_MS));
             let default_action = match default_action {
-                Default::Allow => DefaultAction::Allow,
-                Default::Audit => DefaultAction::Audit,
-                Default::Deny => DefaultAction::Deny,
+                DefaultArg::Allow => DefaultAction::Allow,
+                DefaultArg::Audit => DefaultAction::Audit,
+                DefaultArg::Deny => DefaultAction::Deny,
             };
             let yaml = generate(
                 &obs,
@@ -218,120 +678,223 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
             );
             // Never hand out something that does not load.
-            nexwarden_policy::from_str(&yaml, "generated policy")
-                .context("generated policy does not validate (bug)")?;
+            nexwarden_policy::from_str(&yaml, "generated policy").map_err(|e| {
+                Fail::new(
+                    exit::ERROR,
+                    format!("generated policy does not validate (bug): {e}"),
+                )
+            })?;
             match output {
                 Some(path) => {
-                    std::fs::write(&path, &yaml)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    writeln!(
-                        out,
-                        "wrote {} ({} flows from {} identities)",
-                        path.display(),
-                        obs.flows.len(),
-                        obs.identities.len()
-                    )?;
+                    std::fs::write(&path, &yaml).map_err(|e| {
+                        Fail::new(exit::ERROR, format!("writing {}: {e}", path.display()))
+                    })?;
+                    let v = json!({ "file": path, "flows": obs.flows.len(), "identities": obs.identities.len() });
+                    if !o.structured(&v)? {
+                        writeln!(
+                            o.w,
+                            "wrote {} ({} flows from {} identities)",
+                            path.display(),
+                            obs.flows.len(),
+                            obs.identities.len()
+                        )?;
+                    }
                 }
-                None => out.write_all(yaml.as_bytes())?,
+                None => o.w.write_all(yaml.as_bytes())?,
             }
         }
-        Cmd::Policy(PolicyCmd::Diff { file, days, limit }) => {
-            let policy = nexwarden_policy::load(&file)?;
-            let obs = export(&cli.socket, days)?;
+        PolicyCmd::Diff { file, days, limit } => {
+            let policy = load_policy(&file)?;
+            let obs = export(socket, days).await?;
             let rep = diff(&policy, &obs, 0);
-            let table = |out: &mut std::io::StdoutLock<'_>,
-                         title: &str,
-                         lines: &[nexwarden_policy::diff::Line]|
-             -> std::io::Result<()> {
-                writeln!(out, "{title}")?;
-                row(
-                    out,
-                    [
-                        "CONNS",
-                        "LAST SEEN",
-                        "EXECUTABLE",
-                        "USER",
-                        "DIR",
-                        "PROTO",
-                        "PEER",
-                        "PORT",
-                    ],
+            let lines = |ls: &[nexwarden_policy::diff::Line]| -> Vec<pb::BlockedFlow> {
+                ls.iter()
+                    .map(|l| pb::BlockedFlow {
+                        exe: l.exe.clone(),
+                        user: l.user.clone().unwrap_or_default(),
+                        direction: if l.direction == Direction::Inbound {
+                            "inbound"
+                        } else {
+                            "outbound"
+                        }
+                        .into(),
+                        protocol: proto_name(l.protocol),
+                        peer: l.peer.to_string(),
+                        name: l.name.clone().unwrap_or_default(),
+                        port: u32::from(l.port),
+                        count: l.count,
+                        last_ms: l.last_ms,
+                    })
+                    .collect()
+            };
+            let (blocked, audited) = (lines(&rep.blocked), lines(&rep.audited));
+            let v = json!({ "file": file, "policy": policy.metadata.name, "would_block": blocked, "blocked_connections": rep.blocked_connections, "audit_only": audited, "allowed": rep.allowed, "unknown_identity": rep.unknown_identity });
+            if !o.structured(&v)? {
+                writeln!(
+                    o.w,
+                    "Replayed {} flows observed by nexwardend against {} ({}):",
+                    blocked.len() + audited.len() + rep.allowed as usize,
+                    file.display(),
+                    policy.metadata.name
                 )?;
-                for l in lines.iter().take(limit) {
-                    let dir = if l.direction == Direction::Inbound {
-                        "in"
-                    } else {
-                        "out"
-                    };
-                    let peer = match &l.name {
-                        Some(n) => format!("{} ({n})", l.peer),
-                        None => l.peer.to_string(),
-                    };
-                    row(
-                        out,
-                        [
-                            &l.count.to_string(),
-                            &rfc3339(l.last_ms),
-                            &l.exe,
-                            l.user.as_deref().unwrap_or("-"),
-                            dir,
-                            &proto_name(l.protocol),
-                            &peer,
-                            &l.port.to_string(),
-                        ],
+                if blocked.is_empty() {
+                    writeln!(o.w, "  nothing would be blocked")?;
+                } else {
+                    let title = format!(
+                        "WOULD BLOCK {} flows ({} connections):",
+                        blocked.len(),
+                        rep.blocked_connections
+                    );
+                    writeln!(o.w, "{}", o.paint(&title, Style::Red))?;
+                    o.table(
+                        &BLOCKED_HEAD,
+                        &blocked_rows(&blocked[..blocked.len().min(limit)]),
+                        |_, _| None,
+                    )?;
+                    if blocked.len() > limit {
+                        writeln!(o.w, "  ... {} more", blocked.len() - limit)?;
+                    }
+                }
+                if !audited.is_empty() {
+                    writeln!(o.w, "AUDIT ONLY {} flows:", audited.len())?;
+                    o.table(
+                        &BLOCKED_HEAD,
+                        &blocked_rows(&audited[..audited.len().min(limit)]),
+                        |_, _| None,
                     )?;
                 }
-                if lines.len() > limit {
-                    writeln!(out, "  ... {} more", lines.len() - limit)?;
+                writeln!(
+                    o.w,
+                    "Allowed: {} flows. Skipped (unknown identity): {}.",
+                    rep.allowed, rep.unknown_identity
+                )?;
+            }
+            if !blocked.is_empty() {
+                return Ok(exit::FINDINGS);
+            }
+        }
+        PolicyCmd::Apply { file, dry_run } => {
+            let p = load_policy(&file)?;
+            let yaml = flatten(&p)?;
+            let r = client(socket)
+                .await?
+                .apply_policy(pb::ApplyPolicyRequest {
+                    yaml,
+                    source: file.display().to_string(),
+                    dry_run,
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                for f in &r.lint {
+                    writeln!(
+                        o.w,
+                        "{}",
+                        o.paint(&format!("{}: {f}", file.display()), Style::Yellow)
+                    )?;
                 }
-                Ok(())
-            };
-            writeln!(
-                out,
-                "Replayed {} flows observed by nexwardend against {} ({}):",
-                rep.blocked.len() + rep.audited.len() + rep.allowed as usize,
-                file.display(),
-                policy.metadata.name
-            )?;
-            if rep.blocked.is_empty() {
-                writeln!(out, "  nothing would be blocked")?;
-            } else {
-                table(
-                    &mut out,
-                    &format!(
-                        "WOULD BLOCK {} flows ({} connections):",
-                        rep.blocked.len(),
-                        rep.blocked_connections
-                    ),
-                    &rep.blocked,
+                let v = r.version.unwrap_or_default();
+                if dry_run {
+                    writeln!(
+                        o.w,
+                        "{}: valid on the agent, policy {:?}, {} rules (not installed)",
+                        file.display(),
+                        v.name,
+                        v.rules
+                    )?;
+                } else {
+                    writeln!(
+                        o.w,
+                        "Applied {} as version {} ({:?}, {} rules), kernel generation {}",
+                        file.display(),
+                        v.version,
+                        v.name,
+                        v.rules,
+                        r.generation
+                    )?;
+                }
+            }
+        }
+        PolicyCmd::Rollback { to } => {
+            let r = client(socket)
+                .await?
+                .rollback_policy(pb::RollbackPolicyRequest {
+                    to_version: to.unwrap_or(0),
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                let v = r.version.unwrap_or_default();
+                writeln!(
+                    o.w,
+                    "Rolled back from version {} to version {} ({:?}), kernel generation {}",
+                    r.from_version, v.version, v.name, r.generation
                 )?;
             }
-            if !rep.audited.is_empty() {
-                table(
-                    &mut out,
-                    &format!("AUDIT ONLY {} flows:", rep.audited.len()),
-                    &rep.audited,
+        }
+        PolicyCmd::List => {
+            let r = client(socket)
+                .await?
+                .list_policies(pb::ListPoliciesRequest {})
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                if r.versions.is_empty() {
+                    writeln!(
+                        o.w,
+                        "No policy applied yet (the agent uses policy.path from its config)."
+                    )?;
+                    return Ok(exit::OK);
+                }
+                let rows: Vec<Vec<String>> = r
+                    .versions
+                    .iter()
+                    .map(|v| {
+                        vec![
+                            format!("{}{}", v.version, if v.current { " *" } else { "" }),
+                            v.name.clone(),
+                            v.rules.to_string(),
+                            time(v.applied_ms),
+                            v.applied_by.clone(),
+                            v.source.clone(),
+                            v.sha256.chars().take(12).collect(),
+                        ]
+                    })
+                    .collect();
+                o.table(
+                    &[
+                        "VERSION", "NAME", "RULES", "APPLIED", "BY", "SOURCE", "SHA256",
+                    ],
+                    &rows,
+                    |i, s| (i == 0 && s.ends_with('*')).then_some(Style::Green),
                 )?;
-            }
-            writeln!(
-                out,
-                "Allowed: {} flows. Skipped (unknown identity): {}.",
-                rep.allowed, rep.unknown_identity
-            )?;
-            if !rep.blocked.is_empty() {
-                return Ok(ExitCode::from(2));
+                writeln!(o.w, "* = in use")?;
             }
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(exit::OK)
 }
 
-fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(code) => code,
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "error: {e:#}");
-            ExitCode::from(1)
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let format = if cli.json {
+        Format::Json
+    } else if cli.yaml {
+        Format::Yaml
+    } else {
+        Format::Human
+    };
+    let mut stdout = std::io::stdout();
+    match run(cli, &mut stdout, output::color_enabled(format)).await {
+        Ok(code) => ExitCode::from(code),
+        Err(f) => {
+            let _ = stdout.flush();
+            let _ = writeln!(std::io::stderr(), "error: {}", f.msg);
+            ExitCode::from(f.code)
         }
     }
 }

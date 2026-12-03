@@ -1,0 +1,25 @@
+[package]
+name = "nexwarden-api"
+description = "NexWarden control plane API (gRPC, nexwarden.v1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hyper-util = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+
+[build-dependencies]
+protox = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[lints]
+workspace = true

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "nexwarden-agent",
+    "nexwarden-api",
     "nexwarden-cli",
     "nexwarden-common",
     "nexwarden-ebpf",
@@ -11,6 +12,7 @@ members = [
 # nexwarden-ebpf only builds for bpfel-unknown-none; the agent's build.rs compiles it.
 default-members = [
     "nexwarden-agent",
+    "nexwarden-api",
     "nexwarden-cli",
     "nexwarden-common",
     "nexwarden-policy",
@@ -52,6 +54,20 @@ serde_yaml_ng = { version = "0.10", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 nexwarden-policy = { path = "nexwarden-policy", version = "0.1.0" }
+nexwarden-api = { path = "nexwarden-api", version = "0.1.0" }
+
+# Control plane (gRPC over a unix socket; the .proto is compiled by protox, no protoc).
+tonic = { version = "0.14.9" }
+tonic-prost = { version = "0.14.9" }
+tonic-prost-build = { version = "0.14.9" }
+prost = { version = "0.14.6" }
+protox = { version = "0.10.0" }
+tokio-stream = { version = "0.1.19", default-features = false, features = ["net", "sync"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+clap_complete = { version = "4.6.12", default-features = false }
+clap_mangen = { version = "0.3.4", default-features = false }
+insta = { version = "1.49.0", default-features = false, features = ["colors"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

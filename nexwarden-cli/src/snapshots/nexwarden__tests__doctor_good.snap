@@ -1,0 +1,13 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: render(true)
+---
+exit: 0
+CHECK         RESULT  DETAIL
+kernel        ok      Linux 5.15.0-203-generic
+btf           ok      /sys/kernel/btf/vmlinux present
+cgroup_v2     ok      unified hierarchy at /sys/fs/cgroup
+bpf_lsm       ok      active LSMs: lockdown,capability,yama,apparmor,bpf
+capabilities  ok      all needed capabilities are available
+clock         ok      system clock synchronised
+disk          ok      8192 MiB free for /var/lib/nexwarden

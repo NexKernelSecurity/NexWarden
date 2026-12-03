@@ -33,7 +33,7 @@ use nexwarden_policy::{
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use crate::{config::Config, dns, identity::KernelMaps, kernel};
+use crate::{config::Config, dns, identity::KernelMaps, kernel, versions::Versions};
 
 /// Identities remembered for compilation.
 const MAX_KNOWN: usize = 65_536;
@@ -47,6 +47,8 @@ const AGENT_EXE: &str = "internal:nexwardend";
 pub struct PolicyStatus {
     /// Policy file.
     pub path: String,
+    /// Applied version in use (0: the config file's `policy.path`).
+    pub version: u64,
     /// `metadata.name` of the installed policy (None: no policy).
     pub name: Option<String>,
     /// `MODE.policy_gen` after the last install.
@@ -76,6 +78,7 @@ pub struct Engine {
     dirty: bool,
     last_build: Option<Instant>,
     installed: bool,
+    versions: Option<Arc<Versions>>,
     /// Shared with the API.
     pub status: Arc<Mutex<PolicyStatus>>,
 }
@@ -98,11 +101,18 @@ impl Engine {
             dirty: false,
             last_build: None,
             installed: false,
+            versions: None,
             status: Arc::new(Mutex::new(PolicyStatus {
                 path: cfg.policy.path.display().to_string(),
                 ..PolicyStatus::default()
             })),
         }
+    }
+
+    /// Applied versions (`nexwarden policy apply`) take precedence over `policy.path`.
+    pub fn with_versions(mut self, v: Arc<Versions>) -> Self {
+        self.versions = Some(v);
+        self
     }
 
     fn set_status(&self, f: impl FnOnce(&mut PolicyStatus)) {
@@ -114,7 +124,21 @@ impl Engine {
     /// (Re)loads the policy file and installs it. A missing file means "no policy";
     /// a broken file is reported and the installed policy stays.
     pub fn load(&mut self, cfg: &Config, maps: &mut dyn KernelMaps) {
-        self.path = cfg.policy.path.clone();
+        let applied = self
+            .versions
+            .as_ref()
+            .and_then(|v| Some((v.current()?, v.current_path()?)));
+        self.path = applied
+            .as_ref()
+            .map_or_else(|| cfg.policy.path.clone(), |(_, p)| p.clone());
+        let (version, source) = (
+            applied.map_or(0, |(v, _)| v),
+            self.path.display().to_string(),
+        );
+        self.set_status(|s| {
+            s.version = version;
+            s.path = source;
+        });
         self.min_ttl = cfg.dns.min_ttl_secs;
         self.resolve = cfg.dns.resolve;
         if !self.resolve {

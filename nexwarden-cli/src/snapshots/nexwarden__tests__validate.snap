@@ -1,0 +1,6 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(none, &[\"policy\", \"validate\", p_s]).await.replace(p_s, \"policy.yaml\")"
+---
+exit: 0
+policy.yaml: ok, policy "plant-a", 2 rules, 1 lint warnings
