@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "bench",
     "nexwarden-agent",
     "nexwarden-api",
     "nexwarden-cli",
@@ -12,6 +13,7 @@ members = [
 exclude = ["fuzz"]
 # nexwarden-ebpf only builds for bpfel-unknown-none; the agent's build.rs compiles it.
 default-members = [
+    "bench",
     "nexwarden-agent",
     "nexwarden-api",
     "nexwarden-cli",

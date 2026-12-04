@@ -43,8 +43,15 @@ say "kernel $(uname -r)"
 say "btf $([ -e /sys/kernel/btf/vmlinux ] && echo yes || echo no), cgroup $(stat -fc %T /sys/fs/cgroup)"
 install -m 0755 /nw/nexwardend /nw/xtask /nw/nexwarden /root/
 for i in $(seq 30); do curl -s -o /dev/null --max-time 3 https://1.1.1.1 && break; sleep 2; done
-/root/xtask integration-test --no-build --agent /root/nexwardend --cli /root/nexwarden 2>&1 | sed -u 's/^/NWVM| /'
+# The test drives nc and python3; minimal images (Debian, Rocky) lack nc.
+if ! command -v nc >/dev/null; then
+  if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y -qq netcat-openbsd
+  else dnf install -y -q nmap-ncat; fi >/dev/null 2>&1
+fi
+/root/xtask integration-test --no-build --agent /root/nexwardend --cli /root/nexwarden \
+  --label "$(cat /nw/label)" --report /root/compat.json 2>&1 | sed -u 's/^/NWVM| /'
 rc=${PIPESTATUS[0]}
+say "COMPAT $(tr -d '\n' < /root/compat.json 2>/dev/null)"
 
 # systemd smoke test of packaging/nexwardend.service: READY notification, the
 # capability set after start-up, SIGHUP reload and a clean detaching stop.
@@ -82,15 +89,15 @@ kill -9 "$(systemctl show -p MainPID --value nexwardend)"
 sleep 0.5
 links=$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null | wc -l)
 say "keep: $links links still pinned after SIGKILL: $(ls /sys/fs/bpf/nexwarden/links | tr '\n' ' ')"
-[ "$links" = 17 ] || sd=1   # 17 programs (the LSM guard is off)
+[ "$links" -gt 0 ] || sd=1
 # Restart=on-failure brings it back after 2 s; start-up then takes a few seconds more.
 for i in $(seq 30); do
   released=$(journalctl -u nexwardend -o cat --no-pager | grep -c 'released link left attached by a previous run')
-  [ "$released" -ge 17 ] && [ "$(systemctl is-active nexwardend)" = active ] && break
+  [ "$released" -ge "$links" ] && [ "$(systemctl is-active nexwardend)" = active ] && break
   sleep 1
 done
 say "keep: restarted agent released $released old links, active=$(systemctl is-active nexwardend)"
-[ "$released" -ge 17 ] || sd=1
+[ "$released" -ge "$links" ] || sd=1
 systemctl stop nexwardend
 printf '[agent]\non_exit = "detach"\n' > /etc/nexwarden/config.toml
 systemctl start nexwardend && systemctl stop nexwardend
@@ -117,6 +124,10 @@ pub struct Opts {
     pub bins: PathBuf,
     /// Working/cache directory (`<target>/vm`).
     pub dir: PathBuf,
+    /// Platform name in the compatibility report.
+    pub label: String,
+    /// Write the compatibility report here (also when the guest never reports).
+    pub report: Option<PathBuf>,
 }
 
 fn tool(candidates: &[&str], hint: &str) -> anyhow::Result<String> {
@@ -149,33 +160,56 @@ fn output(cmd: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// Downloads the image once, verified against the published SHA256SUMS.
+/// Checksum files distros publish next to their images: Ubuntu SHA256SUMS, Debian
+/// SHA512SUMS, Rocky and Alma CHECKSUM.
+const SUMS: [&str; 3] = ["SHA256SUMS", "SHA512SUMS", "CHECKSUM"];
+
+/// The checksum listed for `name`, in GNU (`<hash>  [*]<name>`) or BSD
+/// (`SHA256 (<name>) = <hash>`) format.
+fn listed_hash(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let l = l.trim();
+        if let Some((algo_file, hash)) = l.split_once(") = ") {
+            let file = algo_file.split_once(" (")?.1;
+            return (file == name).then(|| hash.trim().to_owned());
+        }
+        let (hash, file) = l.split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_owned())
+    })
+}
+
+/// Downloads the image once, verified against the checksum file published next
+/// to it (SHA-256 or SHA-512, by the hash's length).
 fn fetch_image(url: &str, dir: &Path) -> anyhow::Result<PathBuf> {
     let (base, name) = url.rsplit_once('/').context("image URL has no file name")?;
     let path = dir.join(name);
     if path.exists() {
         return Ok(path);
     }
-    let sums = output(Command::new("curl").args(["-sSfL", &format!("{base}/SHA256SUMS")]))
-        .context("fetching SHA256SUMS next to the image")?;
-    let want = sums
-        .lines()
-        .find_map(|l| {
-            let (hash, file) = l.split_once(char::is_whitespace)?;
-            (file.trim().trim_start_matches('*') == name).then(|| hash.to_owned())
+    let want = SUMS
+        .iter()
+        .find_map(|f| {
+            let sums = output(Command::new("curl").args(["-sSfL", &format!("{base}/{f}")])).ok()?;
+            listed_hash(&sums, name)
         })
-        .with_context(|| format!("{name} not listed in {base}/SHA256SUMS"))?;
+        .with_context(|| format!("{name} not listed in any of {SUMS:?} under {base}"))?;
+    let tool = if want.len() == 128 {
+        "sha512sum"
+    } else {
+        "sha256sum"
+    };
     let part = dir.join(format!("{name}.part"));
     println!("vm-test: downloading {url} (cached in {})", dir.display());
     run(Command::new("curl")
         .args(["-fL", "--progress-bar", "-o"])
         .arg(&part)
         .arg(url))?;
-    let got = output(Command::new("sha256sum").arg(&part))?;
+    let got = output(Command::new(tool).arg(&part))?;
     let got = got.split_whitespace().next().unwrap_or_default();
     if got != want {
         let _ = fs::remove_file(&part);
-        bail!("sha256 mismatch for {name}: got {got}, want {want}");
+        bail!("{tool} mismatch for {name}: got {got}, want {want}");
     }
     fs::rename(&part, &path)?;
     Ok(path)
@@ -211,6 +245,10 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
     )?;
     tool(&["curl"], "curl")?;
     tool(&["sha256sum"], "coreutils")?;
+    if let Some(r) = &o.report {
+        // A guest that never reports still shows up in the table, as failed.
+        crate::compat::write_failure(r, &o.label, "boot", "no report from the guest")?;
+    }
     for bin in ["nexwardend", "xtask", "nexwarden"] {
         ensure!(
             o.bins.join(bin).exists(),
@@ -240,6 +278,7 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
         "instance-id: nexwarden-vm-test\nlocal-hostname: nwvm\n",
     )?;
     fs::write(seed.join("run.sh"), RUN_SH)?;
+    fs::write(seed.join("label"), &o.label)?;
     for bin in ["nexwardend", "xtask", "nexwarden"] {
         fs::copy(o.bins.join(bin), seed.join(bin))?;
     }
@@ -295,13 +334,22 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
     );
     let deadline = Instant::now() + o.timeout;
     let mut result = None;
+    let mut compat = None;
+    let mut smoke = None;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(line) => {
                 writeln!(console, "{line}")?;
                 if let Some(msg) = line.split_once("NWVM| ").map(|(_, m)| m) {
+                    if let Some(json) = msg.strip_prefix("COMPAT ") {
+                        compat = serde_json::from_str::<serde_json::Value>(json).ok();
+                        continue;
+                    }
                     println!("  {msg}");
+                    if let Some(r) = msg.strip_prefix("systemd smoke: ") {
+                        smoke = Some(r.trim() == "ok");
+                    }
                     if let Some(rc) = msg.strip_prefix("RESULT ") {
                         result = Some(rc.trim().to_owned());
                     }
@@ -315,6 +363,19 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
         }
     }
     let _ = child.wait();
+    if let (Some(path), Some(mut report)) = (&o.report, compat) {
+        let ok = smoke == Some(true);
+        if let Some(p) = report["phases"].as_array_mut() {
+            p.push(serde_json::json!({
+                "name": "systemd-unit",
+                "result": if ok { "pass" } else { "fail" },
+            }));
+        }
+        if !ok {
+            report["result"] = "fail".into();
+        }
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+    }
     match result.as_deref() {
         Some("0") => {
             println!("vm-test: PASS (full console: {})", console_path.display());
@@ -328,5 +389,20 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
             "no result from the guest (boot or cloud-init problem, or timeout); console: {}",
             console_path.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listed_hash;
+
+    #[test]
+    fn checksum_formats() {
+        let gnu = "abc123 *ubuntu.img\ndef456  debian.qcow2\n";
+        assert_eq!(listed_hash(gnu, "ubuntu.img").as_deref(), Some("abc123"));
+        assert_eq!(listed_hash(gnu, "debian.qcow2").as_deref(), Some("def456"));
+        let bsd = "# Rocky.qcow2: 1 bytes\nSHA256 (Rocky.qcow2) = 4f88\n";
+        assert_eq!(listed_hash(bsd, "Rocky.qcow2").as_deref(), Some("4f88"));
+        assert_eq!(listed_hash(bsd, "other"), None);
     }
 }

@@ -1,5 +1,8 @@
 name: CI
 
+# Every PR and push to main. Each job runs an xtask command, so a failure
+# reproduces locally with the same command (docs/TESTING.md); `cargo xtask test --all`
+# runs all of them.
 on:
   push:
     branches: [main]
@@ -8,115 +11,117 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Toolchains
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
-          rustup toolchain install "$nightly" --profile minimal --component rust-src
-      - name: bpf-linker
-        run: |
-          curl -sSfL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            | sudo tar --zstd -xf - -C /usr/local/bin
+      - uses: ./.github/actions/setup
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: eBPF object
+        run: cargo xtask build-ebpf --release
       - run: cargo test
+      - name: Docs
+        run: cargo doc --no-deps -p nexwarden-agent -p nexwarden-api -p nexwarden-cli -p nexwarden-common -p nexwarden-policy
+        env:
+          RUSTDOCFLAGS: -D warnings
       # 1.5M warm-up + 1M measured events through the pipeline; RSS must stay flat.
       - name: Soak test (memory stays flat)
         run: cargo xtask soak
-      - uses: EmbarkStudios/cargo-deny-action@v2
 
-  # Loads the kernel programs on a real 5.15 kernel (Ubuntu 22.04 guest under QEMU/KVM)
-  # and runs the attribution + enforcement integration test inside it.
-  vm-test:
-    needs: check
+  supply-chain:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: QEMU and ISO tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils genisoimage musl-tools
-      - name: Toolchains
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
-          rustup toolchain install "$nightly" --profile minimal --component rust-src
-      - name: bpf-linker
-        run: |
-          curl -sSfL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            | sudo tar --zstd -xf - -C /usr/local/bin
-      - name: Cache key (image refreshed monthly)
-        id: month
-        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          path: target/vm/ubuntu-22.04-server-cloudimg-amd64.img
-          key: vm-image-ubuntu-22.04-${{ steps.month.outputs.month }}
-      - run: cargo xtask vm-test --timeout 900
-      - if: failure()
+          tool: cargo-audit
+      - run: cargo audit
+
+  # User-visible changes need a CHANGELOG.md entry (label the PR no-changelog if not).
+  changelog:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          ebpf: "false"
+      - run: cargo xtask changelog-check --base "origin/${{ github.base_ref }}"
+        env:
+          NW_SKIP_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') && '1' || '' }}
+
+  # Line coverage of the userspace crates; nexwarden-policy must stay at 80% or more.
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          tools: cargo-llvm-cov
+          cache-key: coverage
+      - run: rustup component add llvm-tools-preview
+      - run: cargo xtask coverage --min-policy 80
+      - if: always()
+        run: cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: vm-test-console
-          path: target/vm/console.log
+          name: coverage
+          path: |
+            target/coverage/lcov.info
+            target/coverage/summary.md
+            target/coverage/html/
           if-no-files-found: ignore
 
-  # The docker OT lab end to end on the runner's own kernel: HMI reads allowed,
-  # the attacker refused, a write from the HMI binary dropped, `ot assets` filled.
-  ot-lab:
-    needs: check
+  # The fuzz targets still build (they run nightly in fuzz.yml).
+  fuzz-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - name: Toolchains
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
-          rustup toolchain install "$nightly" --profile minimal --component rust-src
-      - name: bpf-linker
-        run: |
-          curl -sSfL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            | sudo tar --zstd -xf - -C /usr/local/bin
-      - run: cargo xtask ot-lab-test
-
-  # The Modbus/TCP parser under libFuzzer for a minute.
-  fuzz:
-    needs: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
     env:
-      AYA_BUILD_SKIP: "1"   # the targets never load the eBPF object
+      AYA_BUILD_SKIP: "1"
     steps:
       - uses: actions/checkout@v5
-      - name: Toolchains
-        run: |
-          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
-          rustup toolchain install "$nightly" --profile minimal
-          echo "NIGHTLY=$nightly" >> "$GITHUB_ENV"
-      - run: cargo install cargo-fuzz --locked
-      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run mbap -- -max_total_time=60 -max_len=512
-      - name: Seed corpora
-        run: |
-          mkdir -p fuzz/corpus/policy fuzz/corpus/config
-          for f in $(find policies nexwarden-policy/testdata -name '*.yaml'); do cp "$f" "fuzz/corpus/policy/$(echo "$f" | tr / _)"; done
-          awk '/^```toml/{f=1;next}/^```/{if(f){exit}}f' docs/CONFIG.md > fuzz/corpus/config/full.toml
-      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run policy -- -max_total_time=120 -max_len=4096
-      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run event -- -max_total_time=60
-      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run config -- -max_total_time=120 -max_len=4096
-      - uses: actions/upload-artifact@v7
-        if: failure()
+      - uses: ./.github/actions/setup
         with:
-          name: fuzz-artifacts
-          path: fuzz/artifacts/
+          ebpf: "false"
+          tools: cargo-fuzz
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz build
+
+  # connect() latency, CPU and memory with and without the agent (bench/). On a PR
+  # the base branch's agent is measured interleaved on the same runner and the job
+  # fails on a regression over 10% (docs/PERFORMANCE.md).
+  bench:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: bench
+      - name: Benchmark
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            cargo xtask bench --base "origin/${{ github.base_ref }}" --max-regression 10
+          else
+            cargo xtask bench
+          fi
+      - if: always()
+        run: cat target/bench/results.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench
+          path: target/bench/results.*
+          if-no-files-found: ignore

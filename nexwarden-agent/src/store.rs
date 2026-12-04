@@ -14,7 +14,7 @@
 //! - `decisions`: (ts_ns << 32 | seq) -> JSON decision record
 //! - `names`: address -> last_seen_ms + DNS name
 //! - `listeners`: identity + TCP port -> last_seen_ms (the `new_listener` detection)
-//! - `ot_assets`: OT peer + protocol + port + direction + identity -> JSON [`OtAsset`]
+//! - `ot_assets`: OT peer + protocol + port + direction + identity -> JSON [`OtAsset`](crate::store::OtAsset)
 //!
 //! Writes are buffered and committed in batches; flows are aggregated in memory
 //! between commits, so a burst of identical connections is one row update.

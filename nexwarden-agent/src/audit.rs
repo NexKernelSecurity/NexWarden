@@ -3,7 +3,7 @@
 
 //! Audit log of mutating API calls: `<state_dir>/audit.log`, one JSON object per
 //! line, mode 0600. Every attempt is recorded, including denied and failed ones.
-//! At [`MAX_BYTES`] the file is renamed to `audit.log.1` (one old file is kept).
+//! At [`MAX_BYTES`](crate::audit::MAX_BYTES) the file is renamed to `audit.log.1` (one old file is kept).
 
 use std::{
     io::Write as _,

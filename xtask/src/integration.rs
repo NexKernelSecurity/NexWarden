@@ -203,18 +203,47 @@ pub(crate) fn effective_uid() -> anyhow::Result<u32> {
 }
 
 /// Entry point: re-executes itself under sudo if needed.
-pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
+/// Phases of the integration test, in the order they run (`--phase` picks some).
+pub const PHASES: [&str; 6] = [
+    "attribution",
+    "alerts",
+    "enforcement",
+    "learn-generate-enforce",
+    "dns",
+    "control-plane",
+];
+
+/// What to run and where to write the compatibility report.
+pub struct Opts {
+    /// Phases to run (empty: all).
+    pub phases: Vec<String>,
+    /// Write a JSON report (kernel, features, per-phase results) here.
+    pub report: Option<PathBuf>,
+    /// Name of the platform in the report, e.g. "Ubuntu 24.04".
+    pub label: String,
+}
+
+pub fn run(agent: &Path, cli: &Path, o: &Opts) -> anyhow::Result<()> {
+    if let Some(bad) = o.phases.iter().find(|p| !PHASES.contains(&p.as_str())) {
+        bail!("unknown phase {bad}; phases: {}", PHASES.join(", "));
+    }
     if effective_uid()? != 0 {
         let me = std::env::current_exe()?;
-        let status = Command::new("sudo")
-            .arg("-E")
+        let mut sudo = Command::new("sudo");
+        sudo.arg("-E")
             .arg(me)
             .args(["integration-test", "--no-build", "--agent"])
             .arg(agent)
             .arg("--cli")
             .arg(cli)
-            .status()
-            .context("spawning sudo")?;
+            .args(["--label", &o.label]);
+        for p in &o.phases {
+            sudo.args(["--phase", p]);
+        }
+        if let Some(r) = &o.report {
+            sudo.arg("--report").arg(std::path::absolute(r)?);
+        }
+        let status = sudo.status().context("spawning sudo")?;
         ensure!(status.success(), "integration test failed");
         return Ok(());
     }
@@ -226,29 +255,123 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     std::fs::write(format!("{DIR}/config.toml"), config_toml("audit"))?;
     std::fs::write(
         format!("{DIR}/intel.txt"),
-        format!("# test feed\n{INTEL_NET}\n"),
+        format!(
+            "# test feed
+{INTEL_NET}
+"
+        ),
     )?;
-    std::fs::write(format!("{DIR}/hook.secret"), "it-secret\n")?;
+    std::fs::write(
+        format!("{DIR}/hook.secret"),
+        "it-secret
+",
+    )?;
     let hooks = hook_receiver()?;
-    let (agent, events) = start_agent(agent)?;
-    let me = Events {
-        rx: events,
-        host_tgid: 0,
+    let mut report = Report::new(&o.label);
+    let started = start_agent(agent).and_then(|(agent, events)| {
+        let me = Events {
+            rx: events,
+            host_tgid: 0,
+        }
+        .with_host_tgid()?;
+        Ok((agent, me))
+    });
+    let (agent, me) = match started {
+        Ok(s) => s,
+        Err(e) => {
+            report.phase("start", &Err(e));
+            return report.finish(o.report.as_deref());
+        }
+    };
+    if let Ok(v) = status(cli, &|_| true) {
+        report.kernel_info(&v);
     }
-    .with_host_tgid()?;
-    me.attribution()?;
-    me.alerts_export_metrics(&hooks)?;
-    me.enforcement()?;
-    me.learn_generate_enforce(agent.0.id(), cli)?;
-    me.dns_rules(agent.0.id(), cli)?;
-    control_plane(cli)?;
+    let pid = agent.0.id();
+    let selected = |name: &str| o.phases.is_empty() || o.phases.iter().any(|p| p == name);
+    // A failed phase restores what it changed, so the next ones still run and the
+    // report shows every result.
+    for name in PHASES.into_iter().filter(|n| selected(n)) {
+        println!("--- phase {name}");
+        let r = match name {
+            "attribution" => me.attribution(),
+            "alerts" => me.alerts_export_metrics(&hooks),
+            "enforcement" => me.enforcement(),
+            "learn-generate-enforce" => me.learn_generate_enforce(pid, cli),
+            "dns" => me.dns_rules(pid, cli),
+            _ => control_plane(cli),
+        };
+        if let Err(e) = &r {
+            println!("FAIL phase {name}: {e:#}");
+        }
+        report.phase(name, &r);
+    }
     drop(agent);
-    ensure!(
-        !Path::new(PIN_DIR).join(maps::POLICY_0).exists(),
-        "agent left pinned maps behind"
-    );
+    let leftover = if Path::new(PIN_DIR).join(maps::POLICY_0).exists() {
+        Err(anyhow::anyhow!("agent left pinned maps behind"))
+    } else {
+        Ok(())
+    };
+    report.phase("clean-exit", &leftover);
+    report.finish(o.report.as_deref())?;
     println!("integration test: all checks passed");
     Ok(())
+}
+
+/// Compatibility report of one run (docs/COMPATIBILITY.md is built from these).
+struct Report(Value);
+
+impl Report {
+    fn new(label: &str) -> Self {
+        let read = |p: &str| std::fs::read_to_string(p).map(|s| s.trim().to_owned()).ok();
+        let os = read("/etc/os-release").and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_owned())
+        });
+        Self(serde_json::json!({
+            "label": label,
+            "kernel": read("/proc/sys/kernel/osrelease"),
+            "os": os,
+            "btf": Path::new("/sys/kernel/btf/vmlinux").exists(),
+            "lsm": read("/sys/kernel/security/lsm"),
+            "phases": [],
+        }))
+    }
+
+    fn kernel_info(&mut self, status: &Value) {
+        self.0["features"] = status["kernel"]["features"].clone();
+        self.0["programs"] = status["programs"].clone();
+    }
+
+    fn phase(&mut self, name: &str, r: &anyhow::Result<()>) {
+        let entry = match r {
+            Ok(()) => serde_json::json!({ "name": name, "result": "pass" }),
+            Err(e) => {
+                serde_json::json!({ "name": name, "result": "fail", "detail": format!("{e:#}") })
+            }
+        };
+        if let Some(p) = self.0["phases"].as_array_mut() {
+            p.push(entry);
+        }
+    }
+
+    /// Writes the report and fails if any phase failed.
+    fn finish(mut self, path: Option<&Path>) -> anyhow::Result<()> {
+        let failed: Vec<String> = self.0["phases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["result"] == "fail")
+            .filter_map(|p| p["name"].as_str().map(str::to_owned))
+            .collect();
+        self.0["result"] = if failed.is_empty() { "pass" } else { "fail" }.into();
+        if let Some(path) = path {
+            std::fs::write(path, serde_json::to_string_pretty(&self.0)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        ensure!(failed.is_empty(), "failed phases: {}", failed.join(", "));
+        Ok(())
+    }
 }
 
 pub(crate) fn mount_bpffs() -> anyhow::Result<()> {

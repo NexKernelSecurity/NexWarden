@@ -1,0 +1,37 @@
+name: E2E
+
+# End to end on the runner's own kernel, as root.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The docker OT lab: HMI reads allowed, the attacker refused, a write from the
+  # HMI binary dropped, `ot assets` filled. Locally: `cargo xtask ot-lab-test`.
+  ot-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: cargo xtask ot-lab-test
+
+  # Learn normal traffic, `policy generate`, validate and diff, enforce: learned
+  # traffic passes, a new destination gets EPERM. Locally:
+  # `cargo xtask integration-test --phase learn-generate-enforce` (in a VM).
+  learn-generate-enforce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: cargo xtask integration-test --phase learn-generate-enforce
