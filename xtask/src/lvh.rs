@@ -56,26 +56,37 @@ pub fn run(
     fs::create_dir_all(&dir)?;
     crate::compat::write_failure(report, label, "boot", "no report from the guest")?;
 
-    // lvh names the pulled image <image>_<tag without the build date>.qcow2.zst.
-    let short = tag.rsplit_once('-').map_or(tag, |(k, _)| k);
-    let qcow = dir.join(format!("images/complexity-test_{short}.qcow2"));
-    if !qcow.exists() {
-        let ok = Command::new("lvh")
-            .args(["images", "pull", &format!("{IMAGE}:{tag}"), "--dir"])
-            .arg(&dir)
-            .status()
-            .with_context(|| format!("running lvh: install it with `docker cp $(docker create quay.io/lvh-images/lvh:{LVH_VERSION}):/usr/bin/lvh ~/.local/bin/`"))?
-            .success();
-        ensure!(ok, "lvh images pull {IMAGE}:{tag} failed");
-        let zst = qcow.with_extension("qcow2.zst");
-        let ok = Command::new("zstd")
-            .args(["-dfq", "--rm"])
-            .arg(&zst)
-            .status()
-            .context("running zstd")?
-            .success();
-        ensure!(ok, "decompressing {} failed", zst.display());
-    }
+    // Each tag pulls into its own directory; the file name and layout inside are
+    // lvh's business, so look for the image instead of guessing its name.
+    let pulled = dir.join(tag);
+    let qcow = match find_image(&pulled, "qcow2") {
+        Some(q) => q,
+        None => {
+            let ok = Command::new("lvh")
+                .args(["images", "pull", &format!("{IMAGE}:{tag}"), "--dir"])
+                .arg(&pulled)
+                .status()
+                .with_context(|| format!("running lvh: install it with `docker cp $(docker create quay.io/lvh-images/lvh:{LVH_VERSION}):/usr/bin/lvh ~/.local/bin/`"))?
+                .success();
+            ensure!(ok, "lvh images pull {IMAGE}:{tag} failed");
+            if let Some(zst) = find_image(&pulled, "zst") {
+                let ok = Command::new("zstd")
+                    .args(["-dfq", "--rm"])
+                    .arg(&zst)
+                    .status()
+                    .context("running zstd")?
+                    .success();
+                ensure!(ok, "decompressing {} failed", zst.display());
+            }
+            find_image(&pulled, "qcow2").with_context(|| {
+                format!(
+                    "no qcow2 image under {} after lvh images pull; found: {:?}",
+                    pulled.display(),
+                    files(&pulled)
+                )
+            })?
+        }
+    };
 
     let console = dir.join("console.log");
     let ok = Command::new("sudo")
@@ -133,6 +144,29 @@ command -v nc >/dev/null && command -v python3 >/dev/null || {{
     );
     println!("lvh {tag}: PASS");
     Ok(())
+}
+
+/// Every file under `dir`.
+fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The first file under `dir` with extension `ext` (`qcow2`, or `zst` for a
+/// compressed `.qcow2.zst`).
+fn find_image(dir: &Path, ext: &str) -> Option<std::path::PathBuf> {
+    files(dir).into_iter().find(|p| {
+        p.extension().is_some_and(|x| x == ext)
+            && (ext == "qcow2" || p.to_string_lossy().ends_with(".qcow2.zst"))
+    })
 }
 
 /// Stops the VM however the run ends.

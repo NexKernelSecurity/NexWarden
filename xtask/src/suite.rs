@@ -338,7 +338,8 @@ pub fn fuzz(secs: u64, targets: &[String]) -> anyhow::Result<()> {
         println!("fuzz: {t} for {secs}s");
         status(
             Command::new("cargo")
-                .args([nightly.as_str(), "fuzz", "run", t, "--"])
+                // A prebuilt (musl) cargo-fuzz would default to its own target.
+                .args([nightly.as_str(), "fuzz", "run", "--target", "x86_64-unknown-linux-gnu", t, "--"])
                 .arg(format!("-max_total_time={secs}"))
                 .arg(format!("-max_len={max_len}"))
                 .current_dir(root.join("fuzz"))

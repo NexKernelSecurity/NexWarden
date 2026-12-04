@@ -92,7 +92,7 @@ jobs:
           path: |
             target/vm/*.img
             target/vm/*.qcow2
-            target/lvh/images/*.qcow2
+            target/lvh/**/*.qcow2
           key: vm-${{ matrix.target }}-${{ hashFiles('xtask/src/matrix.rs') }}-${{ steps.key.outputs.month }}
       - run: ${{ env.MUSL }}/xtask kernel-test ${{ matrix.target }} --no-build
       - if: always()

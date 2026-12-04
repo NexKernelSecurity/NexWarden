@@ -94,7 +94,8 @@ jobs:
           ebpf: "false"
           tools: cargo-fuzz
       - run: rustup toolchain install "$NIGHTLY" --profile minimal
-      - run: cd fuzz && cargo "+$NIGHTLY" fuzz build
+      # The prebuilt cargo-fuzz is a musl binary and would default to that target.
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz build --target x86_64-unknown-linux-gnu
 
   # connect() latency, CPU and memory with and without the agent (bench/). On a PR
   # the base branch's agent is measured interleaved on the same runner and the job

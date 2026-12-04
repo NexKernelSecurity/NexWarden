@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 const DIR: &str = "/tmp/nexwarden-bench";
 const PIN_DIR: &str = "/sys/fs/bpf/nexwarden-bench";
 const METRICS: &str = "127.0.0.1:19480";
+/// Port of [`METRICS`]: the harness, covered by the bench policy too, reads it.
+const METRICS_PORT: u16 = 19480;
 /// Loopback port the generator listens on (the enforce policy allows exactly it).
 const PORT: u16 = 19481;
 
@@ -311,7 +313,7 @@ impl Agent {
         std::fs::write(
             format!("{DIR}/policy.yaml"),
             format!(
-                "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: {{ name: bench }}\ndefaultAction: allow\nrules:\n  - name: generator\n    selector: {{ exe: \"{}\" }}\n    network:\n      - {{ protocol: tcp, cidr: 127.0.0.1/32, ports: [{PORT}] }}\n      - {{ direction: inbound, protocol: tcp, cidr: 127.0.0.1/32, ports: [{PORT}] }}\n",
+                "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: {{ name: bench }}\ndefaultAction: allow\nrules:\n  - name: generator\n    selector: {{ exe: \"{}\" }}\n    network:\n      - {{ protocol: tcp, cidr: 127.0.0.1/32, ports: [{PORT}, {METRICS_PORT}] }}\n      - {{ direction: inbound, protocol: tcp, cidr: 127.0.0.1/32, ports: [{PORT}] }}\n",
                 me.display()
             ),
         )?;
