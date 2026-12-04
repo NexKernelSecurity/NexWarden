@@ -1,0 +1,33 @@
+# MQTT (TCP 1883, TCP 8883 over TLS)
+#
+# Protocol: publish/subscribe messaging, common in IIoT: edge gateways publish
+# sensor and PLC data to a broker; some deployments also subscribe to command
+# topics (Sparkplug B, vendor IoT platforms).
+#
+# Risk: brokers often allow anonymous clients or share one credential; topics
+# rarely have ACLs. A process that reaches the broker can publish false
+# telemetry, subscribe to everything, or send commands to devices that act on
+# a command topic. Unexpected MQTT from an OT host can also be data
+# exfiltration or a C2 channel.
+#
+# This pack defines the `mqtt` guard: only processes that a rule names for
+# ports 1883/8883 may connect to them, and only to the brokers that rule gives.
+#
+# Audit-only until the policy lists `mqtt` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/mqtt.yaml]
+#   rules:
+#     - name: edge-gateway-mqtt
+#       selector: { exe: /usr/bin/edge-agent }
+#       network:
+#         - { protocol: tcp, dns: broker.plant.local, ports: [8883] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-mqtt
+  description: Only named processes may speak MQTT, only to named brokers.
+guards:
+  - name: mqtt
+    description: MQTT clients to brokers (plain and TLS)
+    tcp: [1883, 8883]

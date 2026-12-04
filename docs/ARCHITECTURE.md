@@ -58,6 +58,8 @@ flowchart LR
 | `nw_sock_create` | cgroup `sock_create` (AF_INET/AF_INET6) | no | Connect (`hook=sock_create`, flags `raw_socket` for SOCK_RAW) |
 | `nw_socket` | tracepoint `syscalls/sys_enter_socket`, AF_PACKET only | no | Connect (`hook=packet_socket`) |
 | `nw_inet_state` | tracepoint `sock/inet_sock_set_state` | no | Connect (`hook=inet_accept`; `hook=listen` with the listening address on CLOSE → LISTEN) |
+| `nw_modbus_out` | `cgroup_skb/egress` | yes (drops the segment) | Modbus (requests on tracked connections to the inspected port) |
+| `nw_modbus_in` | `cgroup_skb/ingress` | no | Modbus (exception responses) |
 
 The cgroup programs attach to `/sys/fs/cgroup` (the cgroup v2 root) through BPF links, so they cover every process on the host, containers included, and coexist with programs others attach (systemd, container runtimes).
 
@@ -77,6 +79,10 @@ Inbound attribution: the SYN_RECV → ESTABLISHED transition runs in softirq con
 | `MODE` | array[1] | `Config { mode, unknown_action, policy_gen }` | userspace |
 | `LISTENERS` | LRU hash, 16 Ki | TCP port → `ListenerInfo` | kernel |
 | `SCRATCH` | per-CPU array[1] | `ProcessInfo` build buffer (too big for the stack) | kernel |
+| `MODBUS_SETTINGS` | array[2], indexed by `policy_gen % 2` | `ModbusSettings { port, flags }` (port 0: inspection off) | userspace (with the policy bank) |
+| `MODBUS_0`, `MODBUS_1` | LPM tries, 16 Ki each | `ModbusKey { identity, server address }` → `ModbusAllow` (256-bit function-code set) | userspace (inactive bank only) |
+| `MODBUS_FLOWS` | LRU hash, 16 Ki | socket cookie → `ModbusFlow` (identity, process, next expected frame sequence number, state) | kernel (`connect4/6` adds, `cgroup_skb` updates) |
+| `MODBUS_SEEN` | LRU hash, 16 Ki | (cookie, frame kind) → last report time (event deduplication) | kernel |
 
 All shared types live in `nexwarden-common` with size, alignment and offset asserts.
 
@@ -92,6 +98,24 @@ All shared types live in `nexwarden-common` with size, alignment and offset asse
 `PolicyKey` is `identity (8 bytes BE) | protocol | direction | port (BE) | address (16 bytes)`: byte arrays only, so there's no padding after the LPM `prefixlen`. IPv4 is stored IPv4-mapped (`::ffff:a.b.c.d`), so an IPv4 /24 rule has prefix length `96 + 96 + 24`. Direction is part of the key so inbound and outbound rules never collide. The port is the remote port for outbound and the local (service) port for inbound.
 
 Zeroed `MODE` (learn, unknown = allow, uncovered = allow, bank 0) is fail-open by design.
+
+### OT guards and Modbus inspection
+
+A guard (docs/OT-SAFETY.md) compiles to one entry per guarded (protocol, port) with
+identity 0 and an any-address prefix, valued `deny` when the policy enforces it and
+`audit` otherwise. `decide` consults it only when the exact (protocol, port) lookup
+for the identity missed, so only permissions that name the port pass; the guard
+then decides (also for unknown and uncovered identities) and flags `ot_guard`.
+
+A connect to the inspected Modbus port that was allowed is recorded in
+`MODBUS_FLOWS` under its socket cookie. `nw_modbus_out` parses IPv4/IPv6 and TCP,
+finds the first frame boundary in the segment from the tracked sequence number,
+and walks up to 8 MBAP frames (`nexwarden_common::modbus::walk`). Each function
+code is checked against the identity's allow-list for the server address
+(`modbus::decide`). A denied frame drops the segment without advancing the
+sequence number, so its retransmissions are dropped too. A segment that cannot be
+inspected (split header, lost position, malformed frame) is dropped when the guard
+is enforced, and ends inspection of that connection when it is audit-only.
 
 ## Policy installation (atomic updates)
 
@@ -199,3 +223,4 @@ These sit between "every connection attributed" and what the current hooks can s
 - **Short-lived processes:** those that exit before enrichment are `partial`, with no hash or container. Their identity is inferred from an earlier full sighting of the same executable, if there was one.
 - **Container metadata:** podman images aren't resolved, and pod names and namespaces come from runtime state files, not the Kubernetes API.
 - **Retention cadence:** retention runs every 60 s or every 64 commits. Between passes, the store can briefly exceed `max_entries`.
+- **Modbus inspection:** see docs/OT-SAFETY.md for what is and isn't inspected (data after the function code, inbound requests, more than one inspected port, IPv6 extension headers, connections made before the policy was installed). A dropped request is not answered with a TCP reset: the client times out.

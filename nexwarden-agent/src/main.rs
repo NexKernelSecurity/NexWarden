@@ -27,6 +27,7 @@ mod identity;
 mod kernel;
 mod metrics;
 mod ops;
+mod ot;
 mod pipeline;
 mod policy;
 mod prom;

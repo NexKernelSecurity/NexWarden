@@ -1,0 +1,24 @@
+# Fuzz targets (cargo-fuzz, needs nightly): cargo +nightly fuzz run mbap
+# Its own workspace, so the main build, clippy and cargo deny never see libfuzzer.
+[package]
+name = "nexwarden-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nexwarden-common = { path = "../nexwarden-common" }
+
+[[bin]]
+name = "mbap"
+path = "fuzz_targets/mbap.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

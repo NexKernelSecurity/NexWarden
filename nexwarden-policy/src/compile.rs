@@ -21,10 +21,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexwarden_common::{POLICY_FIXED_BITS, PolicyKey, action, proto};
+use nexwarden_common::{
+    ModbusAllow, ModbusKey, ModbusSettings, POLICY_FIXED_BITS, PolicyKey, action, modbus, proto,
+};
 
 use crate::{
-    eval::{Resolve, selector_matches},
+    eval::{Resolve, modbus_allow, selector_matches, union},
     identity::ProcessIdentity,
     load::Policy,
     model::{DefaultAction, Permission, RuleAction, Target},
@@ -35,6 +37,8 @@ use crate::{
 pub const MAX_ENTRIES: usize = 65_536;
 /// Ports a single permission may expand to.
 pub const MAX_PORTS_PER_PERMISSION: u32 = 4096;
+/// Entries per Modbus bank the kernel map holds.
+pub const MAX_MODBUS_ENTRIES: usize = 16_384;
 
 /// One kernel `POLICY` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,6 +88,40 @@ pub struct Compiled {
     pub default_action: u32,
     /// Identities the policy covers.
     pub covered: BTreeSet<u64>,
+    /// Modbus inspection settings for this bank (port 0: off).
+    pub modbus: ModbusSettings,
+    /// Modbus function-code allow-lists (`MODBUS_*` bank entries), sorted.
+    pub modbus_entries: Vec<ModbusEntry>,
+}
+
+/// One `MODBUS_*` entry: what `identity` may send to servers in `server`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModbusEntry {
+    /// Client identity.
+    pub identity: u64,
+    /// Server prefix.
+    pub server: Cidr,
+    /// Allowed function codes.
+    pub functions: [u8; 32],
+}
+
+impl ModbusEntry {
+    /// LPM prefix length (64 identity bits + address bits).
+    pub fn prefix_len(&self) -> u32 {
+        64 + u32::from(self.server.bits())
+    }
+
+    /// The kernel key.
+    pub fn key(&self) -> ModbusKey {
+        ModbusKey::new(self.identity, self.server.addr())
+    }
+
+    /// The kernel value.
+    pub fn allow(&self) -> ModbusAllow {
+        ModbusAllow {
+            functions: self.functions,
+        }
+    }
 }
 
 /// Compilation errors.
@@ -195,6 +233,45 @@ pub fn compile(
         ..Compiled::default()
     };
     let mut entries = BTreeSet::new();
+    // Guards: one entry per guarded (protocol, port), any address, identity 0.
+    for g in &policy.guards {
+        let act = if policy.enforce_guards.contains(&g.name) {
+            action::DENY
+        } else {
+            action::AUDIT
+        };
+        for (p, ranges) in [(proto::TCP, &g.tcp), (proto::UDP, &g.udp)] {
+            for port in ranges.iter().flat_map(|r| r.lo..=r.hi) {
+                let (len, k) = PolicyKey::guard(p, port);
+                entries.insert(Entry {
+                    prefix_len: len,
+                    key: PolicyKeyOrd {
+                        identity: 0,
+                        protocol: k.protocol,
+                        direction: k.direction,
+                        port,
+                        addr: [0; 16],
+                    },
+                    action: act,
+                });
+            }
+        }
+    }
+    let modbus_port = policy
+        .modbus_guard()
+        .and_then(|(g, enforced)| Some((g.tcp.first()?.lo, enforced)));
+    if let Some((port, enforced)) = modbus_port {
+        out.modbus = ModbusSettings {
+            port,
+            _pad: 0,
+            flags: if enforced {
+                modbus::settings::ENFORCE
+            } else {
+                0
+            },
+        };
+    }
+    let mut modbus_entries = BTreeSet::new();
     for (id, identity) in identities {
         let rules: Vec<_> = policy
             .rules
@@ -203,6 +280,40 @@ pub fn compile(
             .collect();
         if rules.is_empty() {
             continue;
+        }
+        if let Some((port, _)) = modbus_port {
+            // Allow-lists per server prefix; an entry gets the union of every
+            // permission covering it, so the longest-prefix lookup sees all that
+            // match the address (see eval::modbus_functions).
+            let mut atoms: Vec<(Cidr, ModbusAllow)> = Vec::new();
+            for p in rules.iter().flat_map(|r| &r.network) {
+                if p.direction != crate::net::Direction::Outbound
+                    || !matches!(p.protocol, Protocol::Tcp | Protocol::Any)
+                    || !p.names_port(port)
+                {
+                    continue;
+                }
+                let cidrs = match &p.target {
+                    Target::Cidr(c) => vec![*c],
+                    Target::Dns(n) => resolve(n, identity),
+                };
+                atoms.extend(cidrs.into_iter().map(|c| (c, modbus_allow(p))));
+            }
+            let prefixes: BTreeSet<Cidr> = atoms.iter().map(|(c, _)| *c).collect();
+            for q in prefixes {
+                let allow = atoms
+                    .iter()
+                    .filter(|(c, _)| c.covers(&q))
+                    .map(|(_, a)| *a)
+                    .reduce(|a, b| union(&a, &b));
+                if let Some(a) = allow {
+                    modbus_entries.insert(ModbusEntry {
+                        identity: *id,
+                        server: q,
+                        functions: a.functions,
+                    });
+                }
+            }
         }
         out.covered.insert(*id);
         let (len, m) = PolicyKey::marker(*id);
@@ -279,8 +390,22 @@ pub fn compile(
     if entries.len() > MAX_ENTRIES {
         return Err(CompileError::TooManyEntries(entries.len()));
     }
+    if modbus_entries.len() > MAX_MODBUS_ENTRIES {
+        return Err(CompileError::TooManyEntries(modbus_entries.len()));
+    }
     out.entries = entries.into_iter().collect();
+    out.modbus_entries = modbus_entries.into_iter().collect();
     Ok(out)
+}
+
+/// Kernel Modbus allow-list for (identity, server) as the LPM trie would return
+/// it (for tests).
+pub fn simulate_modbus(c: &Compiled, identity: u64, server: &[u8; 16]) -> Option<ModbusAllow> {
+    c.modbus_entries
+        .iter()
+        .filter(|e| e.identity == identity && e.server.contains(server))
+        .max_by_key(|e| e.server.bits())
+        .map(ModbusEntry::allow)
 }
 
 /// Kernel decision for a flow against compiled entries, simulating the LPM trie

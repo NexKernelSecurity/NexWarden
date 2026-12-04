@@ -29,6 +29,8 @@ service Agent {
   rpc ApplyPolicy(ApplyPolicyRequest) returns (ApplyPolicyResponse);
   // Mutating (root, audited).
   rpc RollbackPolicy(RollbackPolicyRequest) returns (RollbackPolicyResponse);
+  // OT peers seen (passive asset inventory), most recently seen first.
+  rpc OtAssets(OtAssetsRequest) returns (OtAssetsResponse);
 }
 
 message StatusRequest {}
@@ -257,3 +259,34 @@ message RollbackPolicyResponse {
   PolicyVersion version = 2;
   uint32 generation = 3;
 }
+
+message OtAssetsRequest {
+  // Assets seen in the last N days (0: all retained).
+  uint32 since_days = 1;
+}
+
+message OtAsset {
+  // Peer address (PLC, RTU, broker...).
+  string peer = 1;
+  // OT protocol: the policy guard's name, or the well-known one for the port.
+  string protocol = 2;
+  // tcp or udp.
+  string transport = 3;
+  // Server port.
+  uint32 port = 4;
+  // outbound (the local process is the client) or inbound.
+  string direction = 5;
+  // Identity of the local process (0: unknown).
+  uint64 identity = 6;
+  string exe = 7;
+  string user = 8;
+  uint64 first_ms = 9;
+  uint64 last_ms = 10;
+  // Connections and inspected frames.
+  uint64 count = 11;
+  // Modbus unit ids and function codes seen (empty for other protocols).
+  repeated uint32 units = 12;
+  repeated uint32 functions = 13;
+}
+
+message OtAssetsResponse { repeated OtAsset assets = 1; }

@@ -1,0 +1,19 @@
+# OT lab policy (README.md): only the HMI may speak Modbus to the PLC, and only
+# read (functions 1-4, the default when a permission lists none). The Modbus guard
+# is enforced, so in enforce mode every other process is refused at connect() and
+# any write from the HMI is dropped.
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: ot-lab
+  description: Cell network with one PLC, one HMI and nothing else allowed on Modbus
+defaultAction: allow          # the lab only restricts Modbus
+include:
+  - ../../policies/packs/ot/modbus-tcp.yaml
+enforceGuards: [modbus-tcp]
+rules:
+  - name: hmi
+    description: The HMI polls the PLC's holding registers, read-only.
+    selector: { exe: /opt/hmi/bin/hmi }
+    network:
+      - { protocol: tcp, cidr: 172.30.0.10/32, ports: [502] }

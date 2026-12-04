@@ -71,3 +71,37 @@ jobs:
           name: vm-test-console
           path: target/vm/console.log
           if-no-files-found: ignore
+
+  # The docker OT lab end to end on the runner's own kernel: HMI reads allowed,
+  # the attacker refused, a write from the HMI binary dropped, `ot assets` filled.
+  ot-lab:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
+          rustup toolchain install "$nightly" --profile minimal --component rust-src
+      - name: bpf-linker
+        run: |
+          curl -sSfL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | sudo tar --zstd -xf - -C /usr/local/bin
+      - run: cargo xtask ot-lab-test
+
+  # The Modbus/TCP parser under libFuzzer for a minute.
+  fuzz:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchains
+        run: |
+          nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
+          rustup toolchain install "$nightly" --profile minimal
+          echo "NIGHTLY=$nightly" >> "$GITHUB_ENV"
+      - run: cargo install cargo-fuzz --locked
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run mbap -- -max_total_time=60 -max_len=512

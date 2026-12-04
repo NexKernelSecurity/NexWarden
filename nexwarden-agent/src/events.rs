@@ -9,8 +9,8 @@ use std::{
 };
 
 use nexwarden_common::{
-    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, family, flags, hook, kind, mode,
-    proto,
+    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, ModbusEvent, family, flags, hook,
+    kind, modbus, mode, proto,
 };
 
 /// A decoded ring buffer record.
@@ -22,6 +22,8 @@ pub enum Event {
     Exit(ExitEvent),
     /// Network decision point.
     Connect(ConnectEvent),
+    /// An inspected Modbus/TCP frame.
+    Modbus(ModbusEvent),
 }
 
 /// Copies a `T` out of an untrusted byte record if it is large enough.
@@ -40,8 +42,53 @@ impl Event {
             kind::EXEC => read(bytes).map(|e| Self::Exec(Box::new(e))),
             kind::EXIT => read(bytes).map(Self::Exit),
             kind::CONNECT => read(bytes).map(Self::Connect),
+            kind::MODBUS => read(bytes).map(Self::Modbus),
             _ => None,
         }
+    }
+}
+
+/// Name of a Modbus function code (exception bit masked off).
+pub fn modbus_function_name(fc: u8) -> &'static str {
+    match fc & 0x7f {
+        1 => "read_coils",
+        2 => "read_discrete_inputs",
+        3 => "read_holding_registers",
+        4 => "read_input_registers",
+        5 => "write_single_coil",
+        6 => "write_single_register",
+        7 => "read_exception_status",
+        8 => "diagnostics",
+        11 => "get_comm_event_counter",
+        12 => "get_comm_event_log",
+        15 => "write_multiple_coils",
+        16 => "write_multiple_registers",
+        17 => "report_server_id",
+        20 => "read_file_record",
+        21 => "write_file_record",
+        22 => "mask_write_register",
+        23 => "read_write_multiple_registers",
+        24 => "read_fifo_queue",
+        43 => "encapsulated_interface_transport",
+        _ => "other",
+    }
+}
+
+/// Name of a [`modbus::status`].
+pub fn modbus_status_name(s: u8) -> &'static str {
+    match s {
+        modbus::status::OK => "ok",
+        modbus::status::MALFORMED => "malformed",
+        _ => "uninspected",
+    }
+}
+
+/// Name of a [`modbus::message`].
+pub fn modbus_message_name(m: u8) -> &'static str {
+    if m == modbus::message::RESPONSE {
+        "response"
+    } else {
+        "request"
     }
 }
 
@@ -166,6 +213,7 @@ pub fn flag_names(f: u16) -> Vec<&'static str> {
         (flags::OBSERVE_ONLY, "observe_only"),
         (flags::NO_PROCESS, "no_process"),
         (flags::UNCOVERED, "uncovered"),
+        (flags::OT_GUARD, "ot_guard"),
     ]
     .into_iter()
     .filter(|(bit, _)| f & bit != 0)
@@ -228,8 +276,9 @@ mod tests {
             | flags::RAW_SOCKET
             | flags::OBSERVE_ONLY
             | flags::NO_PROCESS
-            | flags::UNCOVERED;
-        assert_eq!(flag_names(all & defined).len(), 8);
+            | flags::UNCOVERED
+            | flags::OT_GUARD;
+        assert_eq!(flag_names(all & defined).len(), 9);
     }
 
     #[test]

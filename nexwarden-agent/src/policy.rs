@@ -203,6 +203,12 @@ impl Engine {
         })
     }
 
+    /// Name of the policy guard covering (IP protocol, server port), if any.
+    pub fn guard_name(&self, protocol: u8, port: u16) -> Option<&str> {
+        let (g, _) = self.policy.as_ref()?.guard_for(protocol, port)?;
+        Some(g.name.as_str())
+    }
+
     /// Records a DNS answer resolved by the agent (`who` = None) or read by a
     /// process of identity `who`; a new address of a policy name schedules a rebuild.
     pub fn dns(&mut self, a: &dns::Answer, who: Option<u64>, now_ms: u64) {
@@ -254,6 +260,7 @@ impl Engine {
                         protocol,
                         target: Target::Cidr(*ns),
                         ports: Some(vec![PortRange { lo: 53, hi: 53 }]),
+                        modbus: None,
                     })
                 })
                 .collect(),
@@ -328,6 +335,7 @@ fn write_bank(c: &Compiled, maps: &mut dyn KernelMaps) -> anyhow::Result<u32> {
     for e in &c.entries {
         maps.insert_policy(next, e)?;
     }
+    maps.write_modbus_bank(next, &c.modbus, &c.modbus_entries)?;
     maps.set_config(&nexwarden_common::Config {
         policy_gen: next,
         ..cfg

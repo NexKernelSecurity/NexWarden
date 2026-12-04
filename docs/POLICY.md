@@ -38,6 +38,27 @@ A permission has:
 
 A `kind: RulePack` file has the same `metadata`, `include` and `rules`, but no `defaultAction`. Its rules are added before the including file's rules. Includes may nest up to 8 levels, and cycles are rejected.
 
+### OT guards
+
+A pack or policy can define **guards**: ports where an industrial protocol runs
+(`policies/packs/ot/` ships one per protocol).
+
+```yaml
+guards:
+  - name: modbus-tcp
+    tcp: [502]
+    inspect: modbus           # optional, one guard, one TCP port
+enforceGuards: [modbus-tcp]   # policy files only; other guards are audit-only
+```
+
+An outbound connection to a guarded port is allowed only by a permission that
+names the port explicitly. Otherwise the guard decides, whatever `defaultAction`
+or the process's other rules say: flagged `ot_guard`, and blocked in enforce mode
+only if the guard is in `enforceGuards`. On the inspected Modbus port, a
+permission may add `modbus: { functions: [1, 2, 3, 4, 6] }` (default: read-only
+1, 2, 3, 4). Guard names must be unique and guards must not share ports. Rollout
+and what is inspected: [OT-SAFETY.md](OT-SAFETY.md).
+
 `nexwarden policy schema` prints the JSON Schema (`--pack` for rule packs). Editors that support YAML schemas can use it for completion and checking.
 
 ## Semantics

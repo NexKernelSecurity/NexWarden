@@ -1,0 +1,33 @@
+# BACnet/IP (UDP 47808, 0xBAC0)
+#
+# Protocol: building automation (HVAC, lighting, access control, fire panels
+# in some installations). Devices discover each other with broadcast Who-Is /
+# I-Am and exchange ReadProperty / WriteProperty, priority-array writes and
+# device-management services.
+#
+# Risk: BACnet/IP has no authentication (BACnet/SC is new and rare). A process
+# that can send to UDP 47808 can override setpoints at a high priority, disable
+# alarms, or ReinitializeDevice; broadcasts reach every device on the segment.
+#
+# This pack defines the `bacnet` guard: only processes that a rule names for
+# UDP 47808 may send to it, and only to the devices or broadcast addresses that
+# rule gives. List the subnet broadcast address if your BMS relies on Who-Is.
+#
+# Audit-only until the policy lists `bacnet` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/bacnet.yaml]
+#   rules:
+#     - name: bms-bacnet
+#       selector: { unit: bms-server.service }
+#       network:
+#         - { protocol: udp, cidr: 10.70.0.0/24, ports: [47808] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-bacnet
+  description: Only named processes may speak BACnet/IP, only to named devices.
+guards:
+  - name: bacnet
+    description: BACnet/IP clients to building controllers
+    udp: [47808]

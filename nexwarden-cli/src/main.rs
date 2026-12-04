@@ -14,7 +14,7 @@ mod tests;
 use std::{io::Write, path::Path, process::ExitCode};
 
 use clap::Parser as _;
-use cli::{Cli, Cmd, DefaultArg, ModeArg, PolicyCmd, VerdictArg};
+use cli::{Cli, Cmd, DefaultArg, ModeArg, OtCmd, PolicyCmd, VerdictArg};
 use nexwarden_api::v1::{self as pb, agent_client::AgentClient};
 use nexwarden_policy::{
     diff::diff,
@@ -193,6 +193,8 @@ fn policy_file(p: &nexwarden_policy::Policy) -> PolicyFile {
         metadata: p.metadata.clone(),
         default_action: p.default_action,
         include: Vec::new(),
+        guards: p.guards.clone(),
+        enforce_guards: p.enforce_guards.clone(),
         rules: p.rules.clone(),
     }
 }
@@ -546,6 +548,64 @@ pub async fn run(cli: Cli, w: &mut dyn Write, color: bool) -> R<u8> {
                         "PEER",
                         "PORT",
                         "CONNS",
+                        "FIRST SEEN",
+                        "LAST SEEN",
+                    ],
+                    &rows,
+                    |_, _| None,
+                )?;
+            }
+        }
+        Cmd::Ot(OtCmd::Assets { since_days }) => {
+            let r = client(socket)
+                .await?
+                .ot_assets(pb::OtAssetsRequest {
+                    since_days: since_days.unwrap_or(0),
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !o.structured(&r)? {
+                let list = |v: &[u32]| {
+                    let s: Vec<String> = v.iter().map(u32::to_string).collect();
+                    if s.is_empty() {
+                        "-".into()
+                    } else {
+                        s.join(",")
+                    }
+                };
+                let rows: Vec<Vec<String>> = r
+                    .assets
+                    .iter()
+                    .map(|a| {
+                        vec![
+                            a.peer.clone(),
+                            a.protocol.clone(),
+                            format!("{}/{}", a.port, a.transport),
+                            a.direction.clone(),
+                            if a.exe.is_empty() {
+                                format!("identity {}", a.identity)
+                            } else {
+                                a.exe.clone()
+                            },
+                            a.count.to_string(),
+                            list(&a.units),
+                            list(&a.functions),
+                            time(a.first_ms),
+                            time(a.last_ms),
+                        ]
+                    })
+                    .collect();
+                o.table(
+                    &[
+                        "PEER",
+                        "PROTOCOL",
+                        "PORT",
+                        "DIR",
+                        "PROCESS",
+                        "SEEN",
+                        "UNITS",
+                        "FUNCTIONS",
                         "FIRST SEEN",
                         "LAST SEEN",
                     ],

@@ -213,6 +213,128 @@ struct RawPermission {
     /// Remote port outbound, local port inbound. Omit for any port.
     #[serde(default)]
     ports: Option<Vec<PortRange>>,
+    /// Modbus/TCP function codes these processes may send to these servers, when
+    /// a guard with `inspect: modbus` covers the port. Omitted: read-only (1-4).
+    #[serde(default)]
+    modbus: Option<ModbusPermission>,
+}
+
+/// Modbus/TCP function codes a permission allows (see docs/OT-SAFETY.md).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModbusPermission {
+    /// Function codes 1..=127, e.g. `[1, 2, 3, 4]` (reads) or `[3, 6, 16]`.
+    #[schemars(length(min = 1))]
+    pub functions: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ModbusPermission {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            functions: Vec<u8>,
+        }
+        let r = Raw::deserialize(d)?;
+        if r.functions.is_empty() {
+            return Err(de::Error::custom("modbus.functions must not be empty"));
+        }
+        if let Some(f) = r.functions.iter().find(|&&f| f == 0 || f > 127) {
+            return Err(de::Error::custom(format!(
+                "modbus function code {f} is out of range (1-127)"
+            )));
+        }
+        Ok(Self {
+            functions: r.functions,
+        })
+    }
+}
+
+/// Deep inspection a guard turns on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Inspect {
+    /// Modbus/TCP: function codes are checked against the rules' allow-lists.
+    Modbus,
+}
+
+/// An OT guard: only processes a rule names for one of these ports, with the
+/// port listed explicitly, may connect to it, and only to the addresses that
+/// rule gives. Everything else (other processes, broad any-port rules, the
+/// default action) is flagged, or denied once the guard is listed in the
+/// policy's `enforceGuards` and the agent is in enforce mode.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Guard {
+    /// Unique name (by convention the pack's protocol, e.g. `modbus-tcp`).
+    #[schemars(length(min = 1))]
+    pub name: String,
+    /// Free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Guarded TCP server ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp: Vec<PortRange>,
+    /// Guarded UDP server ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp: Vec<PortRange>,
+    /// Protocol inspection (needs exactly one TCP port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect: Option<Inspect>,
+}
+
+impl Guard {
+    /// Whether the guard covers an outbound flow to `port` over IP protocol `p`.
+    pub fn covers(&self, p: u8, port: u16) -> bool {
+        let ports = match Protocol::from_number(p) {
+            Some(Protocol::Tcp) => &self.tcp,
+            Some(Protocol::Udp) => &self.udp,
+            _ => return false,
+        };
+        ports.iter().any(|r| r.contains(port))
+    }
+}
+
+impl<'de> Deserialize<'de> for Guard {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "non_empty")]
+            name: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            tcp: Vec<PortRange>,
+            #[serde(default)]
+            udp: Vec<PortRange>,
+            #[serde(default)]
+            inspect: Option<Inspect>,
+        }
+        let r = Raw::deserialize(d)?;
+        if r.tcp.is_empty() && r.udp.is_empty() {
+            return Err(de::Error::custom("a guard needs tcp or udp ports"));
+        }
+        let width: u32 = r.tcp.iter().chain(&r.udp).map(PortRange::width).sum();
+        if width > 64 {
+            return Err(de::Error::custom(format!(
+                "guard {:?} covers {width} ports (max 64)",
+                r.name
+            )));
+        }
+        if r.inspect == Some(Inspect::Modbus) && !(r.tcp.len() == 1 && r.tcp[0].width() == 1) {
+            return Err(de::Error::custom(
+                "inspect: modbus needs exactly one tcp port (e.g. tcp: [502])",
+            ));
+        }
+        Ok(Self {
+            name: r.name,
+            description: r.description,
+            tcp: r.tcp,
+            udp: r.udp,
+            inspect: r.inspect,
+        })
+    }
 }
 
 /// Peer of a permission.
@@ -235,6 +357,17 @@ pub struct Permission {
     pub target: Target,
     /// Ports (`None` = any).
     pub ports: Option<Vec<PortRange>>,
+    /// Modbus function codes (see [`ModbusPermission`]).
+    pub modbus: Option<ModbusPermission>,
+}
+
+impl Permission {
+    /// Whether the permission lists `port` explicitly (not "any port").
+    pub fn names_port(&self, port: u16) -> bool {
+        self.ports
+            .as_ref()
+            .is_some_and(|r| r.iter().any(|r| r.contains(port)))
+    }
 }
 
 /// Whether `name` is a plausible DNS name (letters, digits, `-`, dots, <= 253).
@@ -277,11 +410,19 @@ impl TryFrom<RawPermission> for Permission {
                 return Err("ports must not be empty (omit it for any port)".into());
             }
         }
+        if r.modbus.is_some()
+            && (r.ports.is_none()
+                || !matches!(r.protocol, Protocol::Tcp | Protocol::Any)
+                || r.direction != Direction::Outbound)
+        {
+            return Err("modbus needs an outbound tcp permission with explicit ports".into());
+        }
         Ok(Self {
             direction: r.direction,
             protocol: r.protocol,
             target,
             ports: r.ports,
+            modbus: r.modbus,
         })
     }
 }
@@ -323,6 +464,9 @@ impl Serialize for Permission {
         if let Some(p) = &self.ports {
             m.serialize_entry("ports", p)?;
         }
+        if let Some(mb) = &self.modbus {
+            m.serialize_entry("modbus", mb)?;
+        }
         m.end()
     }
 }
@@ -363,6 +507,12 @@ pub struct PolicyFile {
     /// RulePack files whose rules are added before this file's rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    /// Guards defined here (in addition to the packs').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<Guard>,
+    /// Guards that deny in enforce mode. Every other guard only flags (audit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforce_guards: Vec<String>,
     /// Rules.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -381,6 +531,9 @@ pub struct RulePackFile {
     /// Further packs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    /// Guards (audit-only until the policy lists them in `enforceGuards`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<Guard>,
     /// Rules.
     #[serde(default)]
     pub rules: Vec<Rule>,

@@ -37,6 +37,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+serde_yaml_ng = { workspace = true }
 
 [build-dependencies]
 aya-build = { workspace = true }

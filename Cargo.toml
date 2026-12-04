@@ -9,6 +9,7 @@ members = [
     "nexwarden-policy",
     "xtask",
 ]
+exclude = ["fuzz"]
 # nexwarden-ebpf only builds for bpfel-unknown-none; the agent's build.rs compiles it.
 default-members = [
     "nexwarden-agent",

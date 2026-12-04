@@ -1,0 +1,32 @@
+# IEC 60870-5-104 (TCP 2404)
+#
+# Protocol: telecontrol between a control centre (SCADA master) and substation
+# RTUs / gateways in power transmission and distribution. Carries measurements
+# and single/double commands, setpoints, interrogations and clock sync.
+#
+# Risk: IEC 104 has no authentication or encryption (IEC 62351 is seldom
+# deployed). Any process that reaches TCP 2404 on an RTU can issue switching
+# commands; this is the protocol Industroyer/CrashOverride used to open
+# breakers.
+#
+# This pack defines the `iec-104` guard: only processes that a rule names for
+# port 2404 may connect to it, and only to the RTUs that rule gives.
+#
+# Audit-only until the policy lists `iec-104` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/iec-104.yaml]
+#   rules:
+#     - name: scada-iec104
+#       selector: { unit: scada-frontend.service }
+#       network:
+#         - { protocol: tcp, cidr: 10.80.0.0/24, ports: [2404] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-iec-104
+  description: Only named processes may speak IEC 60870-5-104, only to named RTUs.
+guards:
+  - name: iec-104
+    description: IEC 104 masters to substation RTUs
+    tcp: [2404]

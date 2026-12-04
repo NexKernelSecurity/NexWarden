@@ -6,6 +6,8 @@
 #[cfg(target_os = "linux")]
 mod integration;
 #[cfg(target_os = "linux")]
+mod otlab;
+#[cfg(target_os = "linux")]
 mod vm;
 
 use std::{
@@ -46,6 +48,18 @@ enum Task {
     Soak,
     /// Kernel integration test on this host (root; use a VM or privileged container).
     IntegrationTest {
+        /// Skip building nexwardend.
+        #[arg(long)]
+        no_build: bool,
+        /// nexwardend binary (default: <target>/debug/nexwardend).
+        #[arg(long)]
+        agent: Option<PathBuf>,
+        /// nexwarden CLI binary (default: next to the agent).
+        #[arg(long)]
+        cli: Option<PathBuf>,
+    },
+    /// End-to-end test with the docker OT lab (examples/ot-lab): root and docker.
+    OtLabTest {
         /// Skip building nexwardend.
         #[arg(long)]
         no_build: bool,
@@ -168,6 +182,25 @@ fn main() -> anyhow::Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!(
                 "integration-test needs Linux (agent: {}, cli: {})",
+                agent.display(),
+                cli.display()
+            )
+        }
+        Task::OtLabTest {
+            no_build,
+            agent,
+            cli,
+        } => {
+            if !no_build {
+                cargo(&["build", "-p", "nexwarden-agent", "-p", "nexwarden-cli"])?;
+            }
+            let agent = agent.unwrap_or_else(|| target_dir().join("debug/nexwardend"));
+            let cli = cli.unwrap_or_else(|| agent.with_file_name("nexwarden"));
+            #[cfg(target_os = "linux")]
+            return otlab::run(&agent, &cli);
+            #[cfg(not(target_os = "linux"))]
+            bail!(
+                "ot-lab-test needs Linux (agent: {}, cli: {})",
                 agent.display(),
                 cli.display()
             )

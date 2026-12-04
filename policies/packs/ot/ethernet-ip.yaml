@@ -1,0 +1,36 @@
+# EtherNet/IP and CIP (TCP/UDP 44818 explicit messaging, UDP 2222 implicit I/O)
+#
+# Protocol: the Common Industrial Protocol over Ethernet, used by Rockwell
+# (Allen-Bradley) ControlLogix/CompactLogix and many drives and I/O blocks.
+# Port 44818 carries explicit messages (tag reads/writes, program up/download,
+# identity requests, list-identity discovery over UDP); UDP 2222 carries the
+# cyclic implicit I/O between scanner and adapters.
+#
+# Risk: CIP has no authentication by default (CIP Security is rare). A process
+# reaching 44818 can write tags, change the controller mode, or reset it;
+# traffic to 2222 can inject I/O data.
+#
+# This pack defines the `ethernet-ip` guard: only processes that a rule names
+# for these ports may use them, and only to the controllers that rule gives.
+# Note: implicit I/O usually runs between controllers and I/O, not from a
+# Linux host; a Linux process sending to UDP 2222 is worth knowing about.
+#
+# Audit-only until the policy lists `ethernet-ip` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/ethernet-ip.yaml]
+#   rules:
+#     - name: factorytalk-cip
+#       selector: { exe: /opt/ftview/bin/*, user: ft }
+#       network:
+#         - { protocol: tcp, cidr: 10.60.0.0/24, ports: [44818] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-ethernet-ip
+  description: Only named processes may speak EtherNet/IP (CIP), only to named controllers.
+guards:
+  - name: ethernet-ip
+    description: EtherNet/IP explicit messaging and implicit I/O
+    tcp: [44818]
+    udp: [2222, 44818]

@@ -87,6 +87,9 @@ pub enum Cmd {
     /// Policies: generate, check, apply, roll back.
     #[command(subcommand)]
     Policy(PolicyCmd),
+    /// OT/ICS: the passive asset inventory.
+    #[command(subcommand)]
+    Ot(OtCmd),
     /// Check that this host can run nexwardend, and print fixes.
     Doctor {
         /// State directory whose free space is checked.
@@ -127,6 +130,18 @@ pub enum DefaultArg {
     Audit,
     /// Deny.
     Deny,
+}
+
+/// OT commands.
+#[derive(Subcommand)]
+pub enum OtCmd {
+    /// OT peers this host talked to (PLCs, RTUs, brokers): protocol, local
+    /// process, first/last seen, Modbus units and function codes.
+    Assets {
+        /// Only assets seen in the last N days.
+        #[arg(long)]
+        since_days: Option<u32>,
+    },
 }
 
 /// Policy commands.

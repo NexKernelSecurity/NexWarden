@@ -13,12 +13,15 @@ use aya::{
     Ebpf, EbpfLoader,
     maps::{Array, HashMap, LpmTrie, MapData, lpm_trie::Key as LpmKey},
     programs::{
-        CgroupAttachMode, CgroupSock, CgroupSockAddr, TracePoint,
+        CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSock, CgroupSockAddr, TracePoint,
         links::{FdLink, PinnedLink},
     },
 };
-use nexwarden_common::{Config as KernelConfig, PolicyKey, ProcessInfo, action, maps, mode};
-use nexwarden_policy::compile::Entry;
+use nexwarden_common::{
+    Config as KernelConfig, ModbusAllow, ModbusKey, ModbusSettings, PolicyKey, ProcessInfo, action,
+    maps, mode,
+};
+use nexwarden_policy::compile::{Entry, ModbusEntry};
 use tracing::{info, warn};
 
 use crate::{
@@ -42,6 +45,12 @@ const SOCK_ADDR: &[&str] = &[
     "nw_sendmsg6",
     "nw_recvmsg4",
     "nw_recvmsg6",
+];
+/// Modbus/TCP inspection (cgroup_skb). They return at once while no policy
+/// turns inspection on.
+const SKB: &[(&str, CgroupSkbAttachType)] = &[
+    ("nw_modbus_out", CgroupSkbAttachType::Egress),
+    ("nw_modbus_in", CgroupSkbAttachType::Ingress),
 ];
 const PINNED_MAPS: &[&str] = &[maps::IDENTITY, maps::POLICY_0, maps::POLICY_1, maps::MODE];
 // bpf_link_create (5.7+) rejects non-zero flags for cgroups; cgroup links always
@@ -178,6 +187,21 @@ impl Kernel {
             new_links.push(("nw_sock_create", p.take_link(id)?.try_into()?));
         }
         self.attached.push("nw_sock_create");
+        for &(prog, at) in SKB {
+            let p: &mut CgroupSkb = self
+                .ebpf
+                .program_mut(prog)
+                .with_context(|| format!("{prog} missing"))?
+                .try_into()?;
+            p.load().with_context(|| format!("loading {prog}"))?;
+            let id = p
+                .attach(&cgroup, at, LINK_MODE)
+                .with_context(|| format!("attaching {prog}"))?;
+            if keep {
+                new_links.push((prog, p.take_link(id)?.try_into()?));
+            }
+            self.attached.push(prog);
+        }
 
         for path in &old {
             match std::fs::remove_file(path) {
@@ -265,6 +289,8 @@ pub struct AyaMaps {
     table: HashMap<MapData, u32, ProcessInfo>,
     mode: Array<MapData, KernelConfig>,
     banks: [LpmTrie<MapData, PolicyKey, u32>; 2],
+    modbus_settings: Array<MapData, ModbusSettings>,
+    modbus: [LpmTrie<MapData, ModbusKey, ModbusAllow>; 2],
 }
 
 impl AyaMaps {
@@ -277,6 +303,11 @@ impl AyaMaps {
             banks: [
                 LpmTrie::try_from(k.take_map(maps::POLICY_0)?)?,
                 LpmTrie::try_from(k.take_map(maps::POLICY_1)?)?,
+            ],
+            modbus_settings: Array::try_from(k.take_map(maps::MODBUS_SETTINGS)?)?,
+            modbus: [
+                LpmTrie::try_from(k.take_map(maps::MODBUS_0)?)?,
+                LpmTrie::try_from(k.take_map(maps::MODBUS_1)?)?,
             ],
         })
     }
@@ -310,7 +341,33 @@ impl crate::identity::KernelMaps for AyaMaps {
                 capacity: cap(bank.map()),
             });
         }
+        for (name, bank) in [maps::MODBUS_0, maps::MODBUS_1]
+            .into_iter()
+            .zip(&self.modbus)
+        {
+            v.push(crate::metrics::MapUsage {
+                name,
+                used: bank.keys().filter(Result::is_ok).count() as u64,
+                capacity: cap(bank.map()),
+            });
+        }
         v
+    }
+    fn write_modbus_bank(
+        &mut self,
+        generation: u32,
+        settings: &ModbusSettings,
+        entries: &[ModbusEntry],
+    ) -> anyhow::Result<()> {
+        let bank = &mut self.modbus[(generation % 2) as usize];
+        let keys: Vec<_> = bank.keys().collect::<Result<_, _>>()?;
+        for k in &keys {
+            bank.remove(k)?;
+        }
+        for e in entries {
+            bank.insert(&LpmKey::new(e.prefix_len(), e.key()), &e.allow(), 0)?;
+        }
+        Ok(self.modbus_settings.set(generation % 2, settings, 0)?)
     }
     fn identity(&self, tgid: u32) -> Option<u64> {
         self.identity.get(&tgid, 0).ok()

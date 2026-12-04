@@ -14,11 +14,16 @@
 //! - `decisions`: (ts_ns << 32 | seq) -> JSON decision record
 //! - `names`: address -> last_seen_ms + DNS name
 //! - `listeners`: identity + TCP port -> last_seen_ms (the `new_listener` detection)
+//! - `ot_assets`: OT peer + protocol + port + direction + identity -> JSON [`OtAsset`]
 //!
 //! Writes are buffered and committed in batches; flows are aggregated in memory
 //! between commits, so a burst of identical connections is one row update.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::Context as _;
 use redb::{
@@ -42,6 +47,10 @@ const DECISIONS: TableDefinition<u128, &[u8]> = TableDefinition::new("decisions"
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
 /// Ports an identity listened on: identity (8 BE) + port (2 BE) -> last_seen_ms (8 BE).
 const LISTENERS: TableDefinition<&[u8], u64> = TableDefinition::new("listeners");
+/// OT peers seen: [`OtKey`] (28 bytes) -> JSON [`OtAsset`].
+const OT_ASSETS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ot_assets");
+/// OT asset rows kept (least recently seen evicted first).
+const MAX_OT_ASSETS: u64 = 10_000;
 /// Listeners kept (least recently seen evicted first).
 const MAX_LISTENERS: u64 = 100_000;
 /// DNS answers kept (least recently seen evicted first).
@@ -131,6 +140,89 @@ impl FlowStats {
     }
 }
 
+/// Aggregation key of an OT asset: who talks to which peer, how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OtKey {
+    /// Remote address (IPv4-mapped for IPv4).
+    pub peer: [u8; 16],
+    /// IP protocol.
+    pub protocol: u8,
+    /// Server port: the remote port outbound, the local port inbound.
+    pub port: u16,
+    /// `nexwarden_common::direction`.
+    pub direction: u8,
+    /// Identity of the local process (0: unknown).
+    pub identity: u64,
+}
+
+impl OtKey {
+    fn bytes(&self) -> [u8; 28] {
+        let mut b = [0u8; 28];
+        b[..16].copy_from_slice(&self.peer);
+        b[16] = self.protocol;
+        b[17..19].copy_from_slice(&self.port.to_be_bytes());
+        b[19] = self.direction;
+        b[20..].copy_from_slice(&self.identity.to_be_bytes());
+        b
+    }
+
+    fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; 28] = b.try_into().ok()?;
+        Some(Self {
+            peer: b[..16].try_into().ok()?,
+            protocol: b[16],
+            port: u16::from_be_bytes([b[17], b[18]]),
+            direction: b[19],
+            identity: u64::from_be_bytes(b[20..].try_into().ok()?),
+        })
+    }
+}
+
+/// What is known about an OT peer for one key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OtAsset {
+    /// Protocol name (an OT pack's guard name, or the well-known one for the port).
+    pub name: String,
+    /// Connections and inspected frames seen.
+    pub count: u64,
+    /// First seen (Unix ms).
+    pub first_ms: u64,
+    /// Last seen (Unix ms).
+    pub last_ms: u64,
+    /// Modbus unit ids seen.
+    #[serde(default)]
+    pub units: BTreeSet<u8>,
+    /// Modbus function codes seen (requests; exceptions as the plain code).
+    #[serde(default)]
+    pub functions: BTreeSet<u8>,
+}
+
+impl OtAsset {
+    fn merge(&mut self, o: &Self) {
+        if self.name.is_empty() {
+            self.name.clone_from(&o.name);
+        }
+        self.count = self.count.saturating_add(o.count);
+        self.first_ms = self.first_ms.min(o.first_ms);
+        self.last_ms = self.last_ms.max(o.last_ms);
+        self.units.extend(&o.units);
+        self.functions.extend(&o.functions);
+    }
+}
+
+/// One row of the OT asset inventory, with the local process resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtAssetRow {
+    /// The key.
+    pub key: OtKey,
+    /// The counters.
+    pub asset: OtAsset,
+    /// Executable of the identity, if stored.
+    pub exe: Option<String>,
+    /// User of the identity, if stored.
+    pub user: Option<String>,
+}
+
 /// Result of a prune pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pruned {
@@ -148,6 +240,7 @@ pub struct Store {
     decisions: Vec<(u128, Vec<u8>)>,
     identities: Vec<(u64, Vec<u8>)>,
     listeners: HashMap<(u64, u16), u64>,
+    ot: HashMap<OtKey, OtAsset>,
     seq: u32,
 }
 
@@ -186,6 +279,7 @@ impl Store {
             txn.open_table(DECISIONS)?;
             txn.open_table(NAMES)?;
             txn.open_table(LISTENERS)?;
+            txn.open_table(OT_ASSETS)?;
         }
         txn.commit()?;
         Ok(Self {
@@ -195,6 +289,7 @@ impl Store {
             decisions: Vec::new(),
             identities: Vec::new(),
             listeners: HashMap::new(),
+            ot: HashMap::new(),
             seq: 0,
         })
     }
@@ -206,6 +301,27 @@ impl Store {
             + self.identities.len()
             + self.names.len()
             + self.listeners.len()
+            + self.ot.len()
+    }
+
+    /// Counts one connection or inspected Modbus frame (`modbus`: unit, function)
+    /// towards an OT asset.
+    pub fn add_ot(&mut self, key: OtKey, name: &str, modbus: Option<(u8, u8)>, at_ms: u64) {
+        let mut one = OtAsset {
+            name: name.to_owned(),
+            count: 1,
+            first_ms: at_ms,
+            last_ms: at_ms,
+            ..OtAsset::default()
+        };
+        if let Some((unit, function)) = modbus {
+            one.units.insert(unit);
+            one.functions.insert(function & 0x7f);
+        }
+        self.ot
+            .entry(key)
+            .and_modify(|a| a.merge(&one))
+            .or_insert(one);
     }
 
     /// Records a new identity (kept if already stored).
@@ -315,6 +431,17 @@ impl Store {
                 v.extend_from_slice(name.as_bytes());
                 t.insert(addr.as_slice(), v.as_slice())?;
             }
+            let mut t = txn.open_table(OT_ASSETS)?;
+            for (k, mut a) in self.ot.drain() {
+                let kb = k.bytes();
+                let old = t
+                    .get(kb.as_slice())?
+                    .and_then(|v| serde_json::from_slice::<OtAsset>(v.value()).ok());
+                if let Some(old) = old {
+                    a.merge(&old);
+                }
+                t.insert(kb.as_slice(), serde_json::to_vec(&a)?.as_slice())?;
+            }
         }
         txn.commit()?;
         Ok(())
@@ -403,6 +530,23 @@ impl Store {
                     t.remove(k.as_slice())?;
                 }
             }
+
+            // OT assets age out with flows, and are capped.
+            let mut t = txn.open_table(OT_ASSETS)?;
+            let cutoff = now_ms.saturating_sub(u64::from(flows.max_age_days) * DAY_MS);
+            t.retain(|_, v| ot_last(v) >= cutoff)?;
+            let len = t.len()?;
+            if len > MAX_OT_ASSETS {
+                let mut by_age: Vec<(u64, Vec<u8>)> = t
+                    .iter()?
+                    .filter_map(|e| e.ok())
+                    .map(|(k, v)| (ot_last(v.value()), k.value().to_vec()))
+                    .collect();
+                by_age.sort_unstable_by_key(|(last, _)| *last);
+                for (_, k) in by_age.iter().take((len - MAX_OT_ASSETS) as usize) {
+                    t.remove(k.as_slice())?;
+                }
+            }
         }
         txn.commit()?;
         Ok(pruned)
@@ -441,6 +585,10 @@ fn name_last(v: &[u8]) -> u64 {
         .map_or(0, u64::from_be_bytes)
 }
 
+fn ot_last(v: &[u8]) -> u64 {
+    serde_json::from_slice::<OtAsset>(v).map_or(0, |a| a.last_ms)
+}
+
 /// Read-only access from other threads (redb allows concurrent readers).
 #[derive(Clone)]
 pub struct StoreReader {
@@ -459,6 +607,41 @@ impl StoreReader {
             }
         }
         out.reverse();
+        Ok(out)
+    }
+
+    /// OT assets last seen at or after `since_ms`, most recently seen first.
+    pub fn ot_assets(&self, since_ms: u64) -> anyhow::Result<Vec<OtAssetRow>> {
+        let txn = self.db.begin_read()?;
+        let ids = txn.open_table(IDENTITIES)?;
+        let mut out = Vec::new();
+        for e in txn.open_table(OT_ASSETS)?.iter()? {
+            let (k, v) = e?;
+            let (Some(key), Ok(asset)) = (
+                OtKey::from_bytes(k.value()),
+                serde_json::from_slice::<OtAsset>(v.value()),
+            ) else {
+                continue;
+            };
+            if asset.last_ms < since_ms {
+                continue;
+            }
+            let ident = ids
+                .get(key.identity)?
+                .and_then(|r| serde_json::from_slice::<serde_json::Value>(r.value()).ok());
+            let field = |f: &str| {
+                ident
+                    .as_ref()
+                    .and_then(|r| r["identity"][f].as_str().map(str::to_owned))
+            };
+            out.push(OtAssetRow {
+                exe: field("exe"),
+                user: field("user"),
+                key,
+                asset,
+            });
+        }
+        out.sort_by_key(|r| std::cmp::Reverse(r.asset.last_ms));
         Ok(out)
     }
 
@@ -657,6 +840,57 @@ mod tests {
                 last_ms: 1000
             }]
         );
+    }
+
+    #[test]
+    fn ot_assets_aggregate_resolve_identities_and_age_out() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        let row = serde_json::json!({ "identity": { "exe": "/opt/hmi", "user": "scada" }, "first_seen_ms": 1 });
+        s.add_identity(9, row.to_string().into_bytes());
+        let plc = OtKey {
+            peer: [7; 16],
+            protocol: 6,
+            port: 502,
+            direction: 1,
+            identity: 9,
+        };
+        assert_eq!(OtKey::from_bytes(&plc.bytes()), Some(plc));
+        s.add_ot(plc, "modbus-tcp", None, 1000);
+        s.add_ot(plc, "modbus-tcp", Some((1, 3)), 2000);
+        s.flush().unwrap();
+        s.add_ot(plc, "modbus-tcp", Some((2, 0x86)), 3000);
+        let old = OtKey { port: 102, ..plc };
+        s.add_ot(old, "s7comm", None, 10);
+        s.flush().unwrap();
+
+        let rows = s.reader().ot_assets(0).unwrap();
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(
+            (r.key, r.exe.as_deref(), r.user.as_deref()),
+            (plc, Some("/opt/hmi"), Some("scada"))
+        );
+        assert_eq!(
+            (r.asset.count, r.asset.first_ms, r.asset.last_ms),
+            (3, 1000, 3000)
+        );
+        assert_eq!(r.asset.units, BTreeSet::from([1, 2]));
+        assert_eq!(
+            r.asset.functions,
+            BTreeSet::from([3, 6]),
+            "exception bit masked"
+        );
+        assert_eq!(s.reader().ot_assets(500).unwrap().len(), 1);
+
+        let flows = config::Flows {
+            max_age_days: 1,
+            ..Default::default()
+        };
+        s.prune(&flows, &config::Decisions::default(), DAY_MS + 500)
+            .unwrap();
+        let left = s.reader().ot_assets(0).unwrap();
+        assert_eq!(left.len(), 1, "s7comm row older than a day is pruned");
     }
 
     #[test]

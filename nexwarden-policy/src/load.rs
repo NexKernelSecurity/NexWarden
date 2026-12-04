@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::model::{DefaultAction, Metadata, PolicyFile, Rule, RulePackFile};
+use crate::model::{DefaultAction, Guard, Inspect, Metadata, PolicyFile, Rule, RulePackFile};
 
 /// Includes nest at most this deep.
 const MAX_INCLUDE_DEPTH: usize = 8;
@@ -27,6 +27,36 @@ pub struct Policy {
     pub default_action: DefaultAction,
     /// All rules.
     pub rules: Vec<Rule>,
+    /// All guards (packs first, in include order).
+    pub guards: Vec<Guard>,
+    /// Names of the guards that are enforced; the others are audit-only.
+    pub enforce_guards: Vec<String>,
+}
+
+impl Policy {
+    /// The guard covering an outbound flow to (`protocol`, `port`), with whether
+    /// it is enforced.
+    pub fn guard_for(&self, protocol: u8, port: u16) -> Option<(&Guard, bool)> {
+        self.guards
+            .iter()
+            .find(|g| g.covers(protocol, port))
+            .map(|g| (g, self.enforce_guards.contains(&g.name)))
+    }
+
+    /// The guard with Modbus inspection, if any, with whether it is enforced.
+    pub fn modbus_guard(&self) -> Option<(&Guard, bool)> {
+        self.guards
+            .iter()
+            .find(|g| g.inspect == Some(Inspect::Modbus))
+            .map(|g| (g, self.enforce_guards.contains(&g.name)))
+    }
+}
+
+/// Everything a file contributes, with the index of its source.
+#[derive(Default)]
+struct Parts {
+    rules: Vec<(Rule, usize)>,
+    guards: Vec<(Guard, usize)>,
 }
 
 /// Policy loading errors.
@@ -153,8 +183,17 @@ pub fn from_str(text: &str, origin: &str) -> Result<Policy, Error> {
             "include needs a policy loaded from a file".into(),
         ));
     }
-    let rules: Vec<(Rule, usize)> = f.rules.into_iter().map(|r| (r, 0)).collect();
-    finish(f.metadata, f.default_action, rules, &[src])
+    let parts = Parts {
+        rules: f.rules.into_iter().map(|r| (r, 0)).collect(),
+        guards: f.guards.into_iter().map(|g| (g, 0)).collect(),
+    };
+    finish(
+        f.metadata,
+        f.default_action,
+        f.enforce_guards,
+        parts,
+        &[src],
+    )
 }
 
 /// Loads a policy file, resolving `include`s relative to the including file.
@@ -166,13 +205,20 @@ pub fn load(path: &Path) -> Result<Policy, Error> {
     })?;
     let f: PolicyFile = parse(&text, &file)?;
     let mut sources = vec![Source { file, text }];
-    let mut rules = Vec::new();
+    let mut parts = Parts::default();
     let mut stack = vec![canonical(path)];
     for inc in &f.include {
-        include(path, 0, inc, &mut stack, &mut sources, &mut rules)?;
+        include(path, 0, inc, &mut stack, &mut sources, &mut parts)?;
     }
-    rules.extend(f.rules.into_iter().map(|r| (r, 0)));
-    finish(f.metadata, f.default_action, rules, &sources)
+    parts.rules.extend(f.rules.into_iter().map(|r| (r, 0)));
+    parts.guards.extend(f.guards.into_iter().map(|g| (g, 0)));
+    finish(
+        f.metadata,
+        f.default_action,
+        f.enforce_guards,
+        parts,
+        &sources,
+    )
 }
 
 fn canonical(p: &Path) -> PathBuf {
@@ -187,7 +233,7 @@ fn include(
     inc: &str,
     stack: &mut Vec<PathBuf>,
     sources: &mut Vec<Source>,
-    out: &mut Vec<(Rule, usize)>,
+    out: &mut Parts,
 ) -> Result<(), Error> {
     let at = |sources: &Vec<Source>, message: String| {
         sources[from_idx].error_at(inc, Some("include"), 1, message)
@@ -221,7 +267,8 @@ fn include(
         include(&path, idx, inner, stack, sources, out)?;
     }
     stack.pop();
-    out.extend(pack.rules.into_iter().map(|r| (r, idx)));
+    out.rules.extend(pack.rules.into_iter().map(|r| (r, idx)));
+    out.guards.extend(pack.guards.into_iter().map(|g| (g, idx)));
     Ok(())
 }
 
@@ -229,9 +276,53 @@ fn include(
 fn finish(
     metadata: Metadata,
     default_action: DefaultAction,
-    rules: Vec<(Rule, usize)>,
+    enforce_guards: Vec<String>,
+    parts: Parts,
     sources: &[Source],
 ) -> Result<Policy, Error> {
+    let Parts { rules, guards } = parts;
+    // Guards: unique names, disjoint ports, one Modbus inspection; the enforced
+    // ones must exist (a typo must not silently leave a guard in audit).
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for (i, (g, src)) in guards.iter().enumerate() {
+        let s = &sources[*src];
+        let at = |m: String| s.error_at(&name_needle(&s.text, &g.name), Some("guards"), 1, m);
+        if seen.insert(g.name.as_str(), *src).is_some() {
+            return Err(at(format!("guard name {:?} is used twice", g.name)));
+        }
+        for (other, _) in &guards[..i] {
+            let overlap = |a: &[crate::net::PortRange], b: &[crate::net::PortRange]| {
+                a.iter()
+                    .any(|x| b.iter().any(|y| x.lo <= y.hi && y.lo <= x.hi))
+            };
+            if overlap(&g.tcp, &other.tcp) || overlap(&g.udp, &other.udp) {
+                return Err(at(format!(
+                    "guard {:?} overlaps the ports of guard {:?}",
+                    g.name, other.name
+                )));
+            }
+            if g.inspect.is_some() && other.inspect == g.inspect {
+                return Err(at(
+                    "only one guard may inspect modbus (the kernel inspects one port)".into(),
+                ));
+            }
+        }
+    }
+    if let Some(e) = enforce_guards
+        .iter()
+        .find(|e| !seen.contains_key(e.as_str()))
+    {
+        let s = &sources[0];
+        return Err(s.error_at(
+            e,
+            Some("enforceGuards"),
+            1,
+            format!(
+                "enforceGuards names {e:?}, but no included pack or this file defines that guard"
+            ),
+        ));
+    }
+    let guards = guards.into_iter().map(|(g, _)| g).collect();
     // Rule names are unique across the policy and its packs. The error points at
     // the second definition (its file and line).
     let mut first: HashMap<&str, usize> = HashMap::new();
@@ -258,6 +349,8 @@ fn finish(
         metadata,
         default_action,
         rules: rules.into_iter().map(|(r, _)| r).collect(),
+        guards,
+        enforce_guards,
     })
 }
 

@@ -32,6 +32,37 @@
     <group>nexwarden_would_deny,</group>
   </rule>
 
+  <!-- OT guards (docs/OT-SAFETY.md). ATT&CK for ICS: T0855 Unauthorized
+       Command Message, T0836 Modify Parameter (not in Wazuh's MITRE database,
+       so named in the description only). -->
+  <rule id="100720" level="10">
+    <if_sid>100701</if_sid>
+    <field name="flags">ot_guard</field>
+    <description>NexWarden OT guard: $(exe) reached a guarded OT port: $(local) -> $(remote) ($(verdict)).</description>
+    <group>nexwarden_ot,</group>
+  </rule>
+
+  <rule id="100721" level="3">
+    <if_sid>100700</if_sid>
+    <field name="event">^modbus$</field>
+    <description>NexWarden Modbus: $(modbus_function) unit $(modbus_unit_id) by $(exe) to $(remote) ($(verdict)).</description>
+    <group>nexwarden_ot,nexwarden_modbus,</group>
+  </rule>
+
+  <rule id="100722" level="10">
+    <if_sid>100721</if_sid>
+    <field name="flags">ot_guard</field>
+    <description>NexWarden Modbus allow-list violation (ATT&amp;CK for ICS T0855): $(modbus_function) unit $(modbus_unit_id) by $(exe) to $(remote) ($(verdict)).</description>
+    <group>nexwarden_ot,nexwarden_modbus,</group>
+  </rule>
+
+  <rule id="100723" level="13">
+    <if_sid>100722</if_sid>
+    <field name="verdict">^deny$</field>
+    <description>NexWarden blocked a Modbus $(modbus_function) to $(remote) by $(exe) (ATT&amp;CK for ICS T0855/T0836).</description>
+    <group>nexwarden_ot,nexwarden_modbus,nexwarden_deny,</group>
+  </rule>
+
   <!-- Built-in detections (docs/EVENTS.md, "Alerts") -->
   <rule id="100710" level="8">
     <if_sid>100700</if_sid>

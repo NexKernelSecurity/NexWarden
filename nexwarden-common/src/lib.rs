@@ -43,6 +43,23 @@ pub mod maps {
     pub const MODE: &str = "MODE";
     /// `local TCP port -> ListenerInfo`.
     pub const LISTENERS: &str = "LISTENERS";
+    /// Two-entry array of [`ModbusSettings`](super::ModbusSettings), one per bank
+    /// (index `policy_gen % 2`).
+    pub const MODBUS_SETTINGS: &str = "MODBUS_SETTINGS";
+    /// LPM trie `ModbusKey -> ModbusAllow`, bank 0 (function-code allow-lists).
+    pub const MODBUS_0: &str = "MODBUS_0";
+    /// As [`MODBUS_0`], bank 1.
+    pub const MODBUS_1: &str = "MODBUS_1";
+    /// The Modbus bank `generation` selects.
+    pub const fn modbus_bank(generation: u32) -> &'static str {
+        if generation.is_multiple_of(2) {
+            MODBUS_0
+        } else {
+            MODBUS_1
+        }
+    }
+    /// LRU `socket cookie -> ModbusFlow`: inspected Modbus/TCP connections.
+    pub const MODBUS_FLOWS: &str = "MODBUS_FLOWS";
 }
 
 /// Default ring buffer size (bytes). Userspace may override at load time.
@@ -76,6 +93,8 @@ pub mod kind {
     pub const EXIT: u32 = 2;
     /// [`ConnectEvent`](super::ConnectEvent).
     pub const CONNECT: u32 = 3;
+    /// [`ModbusEvent`](super::ModbusEvent).
+    pub const MODBUS: u32 = 4;
 }
 
 /// Which hook produced a [`ConnectEvent`].
@@ -142,6 +161,10 @@ pub mod flags {
     pub const TRUNCATED: u16 = 1 << 7;
     /// Identity known but not covered by the policy: `Config::default_action` applied.
     pub const UNCOVERED: u16 = 1 << 8;
+    /// An OT guard decided: the port is guarded and no rule names this process
+    /// for it (connect), or the Modbus function is not on its allow-list.
+    /// With `WOULD_DENY` the guard is enforced, with `AUDIT_RULE` audit-only.
+    pub const OT_GUARD: u16 = 1 << 9;
 }
 
 /// Address families as the kernel numbers them.
@@ -363,6 +386,16 @@ impl PolicyKey {
     pub const fn default_action() -> (u32, Self) {
         Self::marker(0)
     }
+
+    /// An OT guard on an outbound (protocol, port), stored under the reserved
+    /// identity 0 for every address. Its value is `DENY` (enforced guard) or
+    /// `AUDIT` (audit-only guard).
+    pub const fn guard(protocol: u8, port: u16) -> (u32, Self) {
+        (
+            POLICY_FIXED_BITS,
+            Self::new(0, protocol, direction::OUTBOUND, port, [0; 16]),
+        )
+    }
 }
 
 /// Converts an IPv4 prefix length to the IPv4-mapped IPv6 prefix length.
@@ -403,6 +436,10 @@ pub struct Decision {
 ///
 /// Rule precedence: exact (protocol, port), then (protocol, any port), then
 /// (any protocol, any port); within each the longest address prefix wins.
+/// A guarded port ([`PolicyKey::guard`]) is only reachable through the exact
+/// (protocol, port) bucket: when it has no entry for the address, the guard
+/// decides, whatever broader rules or the default would say, also for unknown
+/// processes.
 /// A covered identity (one with a [`PolicyKey::marker`] entry) with no matching
 /// rule is denied; an identity the policy does not cover gets the bank's default
 /// action ([`PolicyKey::default_action`], allow if absent). Denies only take effect when `cfg.mode == ENFORCE` and the
@@ -419,24 +456,45 @@ where
     F: Fn(u32, &PolicyKey) -> Option<u32>,
 {
     let mut fl = 0u16;
-    let act = match identity {
-        None => {
-            fl |= flags::UNKNOWN_IDENTITY;
-            cfg.unknown_action
+    let guard = || {
+        if flow.direction != direction::OUTBOUND || flow.port == 0 {
+            return None;
         }
+        let (_, g) = PolicyKey::guard(flow.protocol, flow.port);
+        lookup(
+            POLICY_FULL_BITS,
+            &PolicyKey {
+                addr: flow.addr,
+                ..g
+            },
+        )
+    };
+    let act = match identity {
+        None => match guard() {
+            Some(g) => {
+                fl |= flags::UNKNOWN_IDENTITY | flags::OT_GUARD;
+                g
+            }
+            None => {
+                fl |= flags::UNKNOWN_IDENTITY;
+                cfg.unknown_action
+            }
+        },
         Some(id) => {
-            let candidates = [
-                (flow.protocol, flow.port),
-                (flow.protocol, 0),
-                (proto::ANY, 0),
-            ];
-            let mut found = None;
-            for (p, port) in candidates {
-                let key = PolicyKey::new(id, p, flow.direction, port, flow.addr);
-                if let Some(a) = lookup(POLICY_FULL_BITS, &key) {
-                    found = Some(a);
+            let exact = PolicyKey::new(id, flow.protocol, flow.direction, flow.port, flow.addr);
+            let mut found = lookup(POLICY_FULL_BITS, &exact);
+            if found.is_none()
+                && let Some(g) = guard()
+            {
+                fl |= flags::OT_GUARD;
+                found = Some(g);
+            }
+            for (p, port) in [(flow.protocol, 0), (proto::ANY, 0)] {
+                if found.is_some() {
                     break;
                 }
+                let key = PolicyKey::new(id, p, flow.direction, port, flow.addr);
+                found = lookup(POLICY_FULL_BITS, &key);
             }
             match found {
                 Some(a) => a,
@@ -481,6 +539,368 @@ where
     Decision { verdict, flags: fl }
 }
 
+// ------------------------------------------------------------------------- Modbus/TCP
+
+/// `MODBUS_SETTINGS[policy_gen % 2]`: whether and how Modbus/TCP is inspected
+/// under that bank. All-zero (port 0) means no inspection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModbusSettings {
+    /// Server port of inspected connections (502); 0 = inspection off.
+    pub port: u16,
+    /// Explicit padding.
+    pub _pad: u16,
+    /// [`modbus::settings`] bits.
+    pub flags: u32,
+}
+
+/// Data part of the `MODBUS_*` LPM trie key (after the kernel's `u32 prefixlen`):
+/// identity, then the server address prefix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModbusKey {
+    /// identity_id, big endian (always matched in full).
+    pub identity: [u8; 8],
+    /// Server address (IPv4-mapped for IPv4).
+    pub addr: [u8; 16],
+}
+
+impl ModbusKey {
+    /// Key of `identity` and `addr`; the rule prefix length is
+    /// `64 + address bits` (lookups use [`MODBUS_FULL_BITS`]).
+    pub const fn new(identity: u64, addr: [u8; 16]) -> Self {
+        Self {
+            identity: identity.to_be_bytes(),
+            addr,
+        }
+    }
+}
+
+/// Prefix length of a fully specified [`ModbusKey`] lookup.
+pub const MODBUS_FULL_BITS: u32 = 64 + 128;
+
+/// `MODBUS_*` value: the function codes an identity may send to a server prefix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModbusAllow {
+    /// Bit `fc` set: function code `fc` allowed (bit `fc % 8` of byte `fc / 8`).
+    pub functions: [u8; 32],
+}
+
+impl ModbusAllow {
+    /// Nothing allowed.
+    pub const NONE: Self = Self { functions: [0; 32] };
+
+    /// Whether function code `fc` is allowed (exception bit masked off).
+    pub const fn allows(&self, fc: u8) -> bool {
+        let fc = fc & 0x7f;
+        self.functions[(fc / 8) as usize] & (1 << (fc % 8)) != 0
+    }
+
+    /// Adds function code `fc` (1..=127).
+    pub const fn with(mut self, fc: u8) -> Self {
+        let fc = fc & 0x7f;
+        self.functions[(fc / 8) as usize] |= 1 << (fc % 8);
+        self
+    }
+}
+
+/// `MODBUS_FLOWS` value: an inspected connection, recorded by connect4/6.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ModbusFlow {
+    /// Identity at connect time (0 = not classified yet; looked up again later).
+    pub identity: u64,
+    /// cgroup v2 id of the connecting process.
+    pub cgroup_id: u64,
+    /// Connecting process.
+    pub tgid: u32,
+    /// Its uid.
+    pub uid: u32,
+    /// TCP sequence number where the next request frame starts (valid with
+    /// [`modbus::flow::SYNCED`]).
+    pub next_seq: u32,
+    /// [`modbus::flow`] bits.
+    pub state: u32,
+    /// Command name of the connecting process.
+    pub comm: [u8; COMM_LEN],
+}
+
+/// One Modbus/TCP frame (or a frame that could not be inspected) on an inspected
+/// connection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ModbusEvent {
+    /// `kind::MODBUS`.
+    pub hdr: EventHeader,
+    /// Identity of the client process, 0 when unknown.
+    pub identity_id: u64,
+    /// Its cgroup v2 id.
+    pub cgroup_id: u64,
+    /// Its uid.
+    pub uid: u32,
+    /// MBAP transaction id.
+    pub transaction: u16,
+    /// MBAP length field (unit id + PDU bytes).
+    pub length: u16,
+    /// MBAP unit id.
+    pub unit: u8,
+    /// Function code (bit 7 set: exception response).
+    pub function: u8,
+    /// One of [`verdict`].
+    pub verdict: u8,
+    /// [`mode`] at decision time (truncated to u8).
+    pub mode: u8,
+    /// One of [`modbus::status`].
+    pub status: u8,
+    /// One of [`modbus::message`].
+    pub message: u8,
+    /// [`flags`] bits.
+    pub flags: u16,
+    /// Local (client) port.
+    pub local_port: u16,
+    /// Remote (server) port.
+    pub remote_port: u16,
+    /// Exception code of an exception response, else 0.
+    pub exception: u8,
+    /// Explicit padding.
+    pub _pad: [u8; 3],
+    /// Local address (IPv4-mapped for IPv4).
+    pub local_addr: [u8; 16],
+    /// Server address (IPv4-mapped for IPv4).
+    pub remote_addr: [u8; 16],
+    /// Command name of the client process.
+    pub comm: [u8; COMM_LEN],
+}
+
+/// Modbus/TCP parsing and decisions, shared by the kernel inspector, the fuzz
+/// target and the tests.
+///
+/// What is inspected: requests a local client sends to the inspected server port
+/// over TCP (IPv4 and IPv6 without extension headers), frame by frame from the
+/// first payload byte of the connection: the 7-byte MBAP header (transaction,
+/// protocol id, length, unit id) and the function code. Data bytes after the
+/// function code are not inspected. Responses from the server are parsed
+/// (first frame of each segment) only to report exception responses.
+pub mod modbus {
+    use super::{Config, Decision, ModbusAllow, ModbusSettings, flags, mode, verdict};
+
+    /// The registered Modbus/TCP port.
+    pub const PORT: u16 = 502;
+    /// MBAP header plus the function code: what has to be in one segment.
+    pub const HEADER_LEN: usize = 8;
+    /// Largest valid MBAP length field (unit id + 253-byte PDU).
+    pub const MAX_LENGTH: u16 = 254;
+    /// Frames inspected per segment; more (pipelined) frames are "uninspected".
+    pub const MAX_FRAMES: u32 = 8;
+
+    /// [`ModbusSettings::flags`] bits.
+    pub mod settings {
+        /// Violations are denied (enforce mode only); without it they are flagged.
+        pub const ENFORCE: u32 = 1 << 0;
+    }
+
+    /// [`ModbusFlow::state`](super::ModbusFlow) bits.
+    pub mod flow {
+        /// `next_seq` is valid.
+        pub const SYNCED: u32 = 1 << 0;
+        /// Inspection gave up on this connection (audit only: something could
+        /// not be inspected); it is no longer reported or checked.
+        pub const LOST: u32 = 1 << 1;
+    }
+
+    /// [`ModbusEvent::status`](super::ModbusEvent) values.
+    pub mod status {
+        /// A well-formed frame; the function code was checked.
+        pub const OK: u8 = 0;
+        /// Not Modbus/TCP: protocol id not 0, or length out of range.
+        pub const MALFORMED: u8 = 1;
+        /// Could not be inspected: the header is split across segments, more
+        /// than [`MAX_FRAMES`](super::MAX_FRAMES) frames in one segment, or the
+        /// stream position was lost.
+        pub const UNINSPECTED: u8 = 2;
+    }
+
+    /// [`ModbusEvent::message`](super::ModbusEvent) values.
+    pub mod message {
+        /// Client to server.
+        pub const REQUEST: u8 = 1;
+        /// Server to client.
+        pub const RESPONSE: u8 = 2;
+    }
+
+    /// The default allow-list when a rule lists none: reads only (coils 1,
+    /// discrete inputs 2, holding registers 3, input registers 4).
+    pub const READ_ONLY: ModbusAllow = ModbusAllow::NONE.with(1).with(2).with(3).with(4);
+
+    /// An MBAP header with its function code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Frame {
+        /// Transaction id.
+        pub transaction: u16,
+        /// Length field: unit id + PDU bytes.
+        pub length: u16,
+        /// Unit id.
+        pub unit: u8,
+        /// Function code.
+        pub function: u8,
+    }
+
+    impl Frame {
+        /// Bytes of the whole frame (6 + length).
+        pub const fn total_len(&self) -> u32 {
+            6 + self.length as u32
+        }
+    }
+
+    /// Parses the first [`HEADER_LEN`] bytes of a frame. `None` when it is not
+    /// Modbus/TCP (protocol id not 0, or a length that cannot hold a function code
+    /// or exceeds the maximum PDU).
+    pub const fn parse(b: &[u8; HEADER_LEN]) -> Option<Frame> {
+        let protocol = u16::from_be_bytes([b[2], b[3]]);
+        let length = u16::from_be_bytes([b[4], b[5]]);
+        if protocol != 0 || length < 2 || length > MAX_LENGTH {
+            return None;
+        }
+        Some(Frame {
+            transaction: u16::from_be_bytes([b[0], b[1]]),
+            length,
+            unit: b[6],
+            function: b[7],
+        })
+    }
+
+    /// How a segment ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum End {
+        /// Every frame starting in the segment was inspected and allowed (or
+        /// only flagged).
+        Clean,
+        /// The visitor denied a frame.
+        Denied,
+        /// A frame header was not Modbus/TCP.
+        Malformed,
+        /// A frame header crosses the end of the segment, or too many frames.
+        Uninspected,
+    }
+
+    /// Result of [`walk`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Walk {
+        /// How it ended.
+        pub end: End,
+        /// Offset (from the first payload byte) of the next frame start; may be
+        /// past the segment end. With `Denied`/`Malformed`/`Uninspected`: the
+        /// start of the frame that stopped the walk.
+        pub next: u32,
+    }
+
+    /// Walks the request frames of one TCP segment of `len` payload bytes whose
+    /// first frame starts at `first`. `load(off, buf)` reads [`HEADER_LEN`] bytes
+    /// at payload offset `off` (false if it cannot); `visit(frame, off)` returns
+    /// whether to go on (false: deny). At most [`MAX_FRAMES`] frames.
+    #[inline(always)]
+    pub fn walk<L, V>(len: u32, first: u32, mut load: L, mut visit: V) -> Walk
+    where
+        L: FnMut(u32, &mut [u8; HEADER_LEN]) -> bool,
+        V: FnMut(&Frame, u32) -> bool,
+    {
+        let mut off = first;
+        for _ in 0..MAX_FRAMES {
+            if off >= len {
+                return Walk {
+                    end: End::Clean,
+                    next: off,
+                };
+            }
+            let mut b = [0u8; HEADER_LEN];
+            if len - off < HEADER_LEN as u32 || !load(off, &mut b) {
+                return Walk {
+                    end: End::Uninspected,
+                    next: off,
+                };
+            }
+            let Some(f) = parse(&b) else {
+                return Walk {
+                    end: End::Malformed,
+                    next: off,
+                };
+            };
+            if !visit(&f, off) {
+                return Walk {
+                    end: End::Denied,
+                    next: off,
+                };
+            }
+            off = off.saturating_add(f.total_len());
+        }
+        Walk {
+            end: if off >= len {
+                End::Clean
+            } else {
+                End::Uninspected
+            },
+            next: off,
+        }
+    }
+
+    /// Decision for one request frame. `function` is `None` for a frame that could
+    /// not be inspected (malformed or uninspected): never on an allow-list.
+    /// `allow` is the client identity's allow-list for the server, if any.
+    #[inline(always)]
+    pub fn decide(
+        cfg: &Config,
+        s: &ModbusSettings,
+        identity_known: bool,
+        allow: Option<&ModbusAllow>,
+        function: Option<u8>,
+    ) -> Decision {
+        let mut fl = 0u16;
+        if !identity_known {
+            fl |= flags::UNKNOWN_IDENTITY;
+        }
+        let allowed = match (allow, function) {
+            (Some(a), Some(fc)) => a.allows(fc),
+            (None, _) => {
+                fl |= flags::NO_RULE;
+                false
+            }
+            (Some(_), None) => false,
+        };
+        if allowed {
+            return Decision {
+                verdict: verdict::ALLOW,
+                flags: fl,
+            };
+        }
+        fl |= flags::OT_GUARD;
+        if s.flags & settings::ENFORCE == 0 {
+            return Decision {
+                verdict: verdict::ALLOW,
+                flags: fl | flags::AUDIT_RULE,
+            };
+        }
+        Decision {
+            verdict: if cfg.mode == mode::ENFORCE {
+                verdict::DENY
+            } else {
+                verdict::ALLOW
+            },
+            flags: fl | flags::WOULD_DENY,
+        }
+    }
+
+    /// Where the frames of a segment with sequence number `seq` start, given the
+    /// connection's expected next frame start: `Some(offset)` (may be past the
+    /// segment: everything in it was inspected before), or `None` if the segment
+    /// starts after the expected frame start (stream position lost).
+    #[inline(always)]
+    pub const fn first_frame(seq: u32, next_seq: u32) -> Option<u32> {
+        let d = next_seq.wrapping_sub(seq);
+        if d > i32::MAX as u32 { None } else { Some(d) }
+    }
+}
+
 #[cfg(feature = "user")]
 mod pod {
     // SAFETY (all impls): #[repr(C)], Copy, only integer/byte-array fields and explicit
@@ -489,12 +909,18 @@ mod pod {
     unsafe impl aya::Pod for super::ProcessInfo {}
     unsafe impl aya::Pod for super::ListenerInfo {}
     unsafe impl aya::Pod for super::PolicyKey {}
+    unsafe impl aya::Pod for super::ModbusSettings {}
+    unsafe impl aya::Pod for super::ModbusKey {}
+    unsafe impl aya::Pod for super::ModbusAllow {}
+    unsafe impl aya::Pod for super::ModbusFlow {}
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
+    use std::vec::Vec;
 
     #[test]
     fn layouts_are_stable() {
@@ -526,6 +952,230 @@ mod tests {
         // LPM keys need the data right after the u32 prefixlen: alignment 1, no padding.
         assert_eq!((size_of::<PolicyKey>(), align_of::<PolicyKey>()), (28, 1));
         assert_eq!(POLICY_FIXED_BITS as usize, offset_of!(PolicyKey, addr) * 8);
+        assert_eq!(
+            (size_of::<ModbusSettings>(), align_of::<ModbusSettings>()),
+            (8, 4)
+        );
+        assert_eq!((size_of::<ModbusKey>(), align_of::<ModbusKey>()), (24, 1));
+        assert_eq!(MODBUS_FULL_BITS as usize, size_of::<ModbusKey>() * 8);
+        assert_eq!(size_of::<ModbusAllow>(), 32);
+        assert_eq!((size_of::<ModbusFlow>(), align_of::<ModbusFlow>()), (48, 8));
+        assert_eq!(offset_of!(ModbusFlow, comm), 32);
+        assert_eq!(
+            (size_of::<ModbusEvent>(), align_of::<ModbusEvent>()),
+            (104, 8)
+        );
+        assert_eq!(offset_of!(ModbusEvent, unit), 40);
+        assert_eq!(offset_of!(ModbusEvent, flags), 46);
+        assert_eq!(offset_of!(ModbusEvent, local_port), 48);
+        assert_eq!(offset_of!(ModbusEvent, local_addr), 56);
+        assert_eq!(offset_of!(ModbusEvent, comm), 88);
+    }
+
+    // ------------------------------------------------------------------ guards
+
+    fn guard(proto: u8, port: u16, a: u32) -> (u32, PolicyKey, u32) {
+        let (len, k) = PolicyKey::guard(proto, port);
+        (len, k, a)
+    }
+
+    #[test]
+    fn guarded_ports_need_an_exact_port_rule() {
+        let any = ipv4_mapped([0, 0, 0, 0]);
+        let rules = [
+            // 42 may reach 1.1.1.0/24 on 502; it also has a broad any-port rule.
+            rule(
+                42,
+                proto::TCP,
+                502,
+                ipv4_mapped([1, 1, 1, 0]),
+                24,
+                action::ALLOW,
+            ),
+            rule(42, proto::ANY, 0, any, 0, action::ALLOW),
+            marker(42),
+            guard(proto::TCP, 502, action::DENY),
+        ];
+        let l = lpm(&rules);
+        let d = decide(&ENFORCE, Some(42), &flow(502, ONE), true, &l);
+        assert_eq!((d.verdict, d.flags), (verdict::ALLOW, 0));
+        // Outside the /24: the broad rule does not open a guarded port.
+        let d = decide(&ENFORCE, Some(42), &flow(502, NINE), true, &l);
+        assert_eq!(
+            (d.verdict, d.flags),
+            (verdict::DENY, flags::OT_GUARD | flags::WOULD_DENY)
+        );
+        // Unknown and uncovered processes are guarded too.
+        let d = decide(&ENFORCE, None, &flow(502, ONE), true, &l);
+        assert_eq!(
+            (d.verdict, d.flags),
+            (
+                verdict::DENY,
+                flags::UNKNOWN_IDENTITY | flags::OT_GUARD | flags::WOULD_DENY
+            )
+        );
+        let d = decide(&ENFORCE, Some(7), &flow(502, ONE), true, &l);
+        assert_eq!(d.verdict, verdict::DENY);
+        // Other ports are untouched; inbound traffic is not guarded.
+        assert_eq!(
+            decide(&ENFORCE, Some(7), &flow(443, ONE), true, &l).flags,
+            flags::UNCOVERED
+        );
+        let inbound = Flow {
+            direction: direction::INBOUND,
+            ..flow(502, ONE)
+        };
+        assert_eq!(
+            decide(&ENFORCE, Some(7), &inbound, true, &l).flags & flags::OT_GUARD,
+            0
+        );
+    }
+
+    #[test]
+    fn audit_guards_only_flag() {
+        let rules = [guard(proto::TCP, 502, action::AUDIT)];
+        let d = decide(&ENFORCE, Some(7), &flow(502, ONE), true, lpm(&rules));
+        assert_eq!(
+            (d.verdict, d.flags),
+            (verdict::ALLOW, flags::OT_GUARD | flags::AUDIT_RULE)
+        );
+    }
+
+    // ------------------------------------------------------------------ modbus
+
+    fn frame(tid: u16, unit: u8, fc: u8, data: &[u8]) -> Vec<u8> {
+        let len = (2 + data.len()) as u16;
+        let mut v = tid.to_be_bytes().to_vec();
+        v.extend_from_slice(&[0, 0]);
+        v.extend_from_slice(&len.to_be_bytes());
+        v.extend_from_slice(&[unit, fc]);
+        v.extend_from_slice(data);
+        v
+    }
+
+    fn walk_all(seg: &[u8], first: u32, deny: &[u8]) -> (modbus::Walk, Vec<modbus::Frame>) {
+        let mut seen = Vec::new();
+        let w = modbus::walk(
+            seg.len() as u32,
+            first,
+            |off, b| {
+                let off = off as usize;
+                match seg.get(off..off + modbus::HEADER_LEN) {
+                    Some(s) => {
+                        b.copy_from_slice(s);
+                        true
+                    }
+                    None => false,
+                }
+            },
+            |f, _| {
+                seen.push(*f);
+                !deny.contains(&f.function)
+            },
+        );
+        (w, seen)
+    }
+
+    #[test]
+    fn mbap_header_is_parsed_and_validated() {
+        let f = frame(0x1234, 17, 3, &[0, 0, 0, 10]);
+        let b: [u8; 8] = f[..8].try_into().unwrap();
+        assert_eq!(
+            modbus::parse(&b),
+            Some(modbus::Frame {
+                transaction: 0x1234,
+                length: 6,
+                unit: 17,
+                function: 3
+            })
+        );
+        let mut bad = b;
+        bad[3] = 1; // protocol id 1
+        assert_eq!(modbus::parse(&bad), None);
+        let mut short = b;
+        short[5] = 1; // length 1: no room for the function code
+        assert_eq!(modbus::parse(&short), None);
+        let mut long = b;
+        long[4] = 1; // length 262 > 254
+        assert_eq!(modbus::parse(&long), None);
+    }
+
+    #[test]
+    fn segments_are_walked_frame_by_frame() {
+        let mut seg = frame(1, 1, 3, &[0, 0, 0, 1]);
+        seg.extend(frame(2, 1, 6, &[0, 1, 0, 1]));
+        let (w, seen) = walk_all(&seg, 0, &[]);
+        assert_eq!((w.end, w.next, seen.len()), (modbus::End::Clean, 24, 2));
+        // The write is denied: the walk stops at its frame.
+        let (w, _) = walk_all(&seg, 0, &[6]);
+        assert_eq!((w.end, w.next), (modbus::End::Denied, 12));
+        // A segment that starts with the tail of an earlier frame.
+        let (w, seen) = walk_all(&seg, 12, &[]);
+        assert_eq!((w.end, seen.len()), (modbus::End::Clean, 1));
+        // A header split across segments cannot be inspected.
+        let (w, _) = walk_all(&seg[..17], 0, &[]);
+        assert_eq!((w.end, w.next), (modbus::End::Uninspected, 12));
+        // A frame longer than the segment: the next one starts in a later segment.
+        let big = frame(3, 1, 16, &[0; 100]);
+        let (w, _) = walk_all(&big[..50], 0, &[]);
+        assert_eq!((w.end, w.next), (modbus::End::Clean, 108));
+        // Not Modbus.
+        let (w, _) = walk_all(b"GET / HTTP/1.1\r\n", 0, &[]);
+        assert_eq!(w.end, modbus::End::Malformed);
+        // Pipelining beyond MAX_FRAMES.
+        let many: Vec<u8> = (0..9).flat_map(|i| frame(i, 1, 3, &[0, 0, 0, 1])).collect();
+        let (w, seen) = walk_all(&many, 0, &[]);
+        assert_eq!((w.end, seen.len()), (modbus::End::Uninspected, 8));
+    }
+
+    #[test]
+    fn stream_position_from_sequence_numbers() {
+        assert_eq!(modbus::first_frame(1000, 1000), Some(0));
+        assert_eq!(modbus::first_frame(1000, 1012), Some(12));
+        assert_eq!(modbus::first_frame(u32::MAX - 1, 3), Some(5)); // wraps
+        assert_eq!(modbus::first_frame(1012, 1000), None); // started after the frame
+    }
+
+    #[test]
+    fn function_codes_are_checked_against_the_allow_list() {
+        let read = modbus::READ_ONLY;
+        assert!(read.allows(3) && read.allows(0x83) && !read.allows(6) && !read.allows(8));
+        let enforce = ModbusSettings {
+            port: 502,
+            _pad: 0,
+            flags: modbus::settings::ENFORCE,
+        };
+        let d = modbus::decide(&ENFORCE, &enforce, true, Some(&read), Some(3));
+        assert_eq!((d.verdict, d.flags), (verdict::ALLOW, 0));
+        let d = modbus::decide(&ENFORCE, &enforce, true, Some(&read), Some(6));
+        assert_eq!(
+            (d.verdict, d.flags),
+            (verdict::DENY, flags::OT_GUARD | flags::WOULD_DENY)
+        );
+        // Uninspectable frames are never allowed; no allow-list at all says so.
+        let d = modbus::decide(&ENFORCE, &enforce, false, None, None);
+        assert_eq!(d.verdict, verdict::DENY);
+        assert_eq!(
+            d.flags,
+            flags::UNKNOWN_IDENTITY | flags::NO_RULE | flags::OT_GUARD | flags::WOULD_DENY
+        );
+        // Audit-only guard, or not in enforce mode: flagged, never denied.
+        let audit = ModbusSettings {
+            flags: 0,
+            ..enforce
+        };
+        let d = modbus::decide(&ENFORCE, &audit, true, Some(&read), Some(16));
+        assert_eq!(
+            (d.verdict, d.flags),
+            (verdict::ALLOW, flags::OT_GUARD | flags::AUDIT_RULE)
+        );
+        let learn = Config {
+            mode: mode::AUDIT,
+            ..ENFORCE
+        };
+        let d = modbus::decide(&learn, &enforce, true, Some(&read), Some(16));
+        assert_eq!(d.verdict, verdict::ALLOW);
+        assert!(d.flags & flags::WOULD_DENY != 0);
     }
 
     #[test]
