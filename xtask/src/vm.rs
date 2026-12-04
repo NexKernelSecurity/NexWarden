@@ -271,11 +271,23 @@ pub fn vm_test(o: &Opts) -> anyhow::Result<()> {
     let seed = work.join("seed");
     fs::create_dir_all(&seed)?;
     let overlay = work.join("overlay.qcow2");
+    // Never smaller than the image (Rocky's is 10G): a shorter disk cuts off the
+    // GPT backup header and the kernel finds no partitions.
+    let info = Command::new(&qemu_img)
+        .args(["info", "--output=json"])
+        .arg(&image)
+        .output()
+        .context("running qemu-img info")?;
+    let virtual_size = serde_json::from_slice::<serde_json::Value>(&info.stdout)
+        .ok()
+        .and_then(|v| v["virtual-size"].as_u64())
+        .unwrap_or(0);
+    let size = virtual_size.max(8 << 30);
     run(Command::new(&qemu_img)
         .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
         .arg(fs::canonicalize(&image)?)
         .arg(&overlay)
-        .arg("8G"))?;
+        .arg(size.to_string()))?;
     fs::write(seed.join("user-data"), USER_DATA)?;
     fs::write(
         seed.join("meta-data"),
