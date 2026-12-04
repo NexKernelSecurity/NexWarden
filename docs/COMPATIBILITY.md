@@ -5,19 +5,42 @@
 
 Each platform boots in a VM and runs the full integration suite (`cargo xtask integration-test`): attribution, alerts and export, enforcement, learn -> generate -> enforce, `dns:` rules and the control plane. Distro images also run the packaged systemd unit. Reproduce one row with `cargo xtask kernel-test <target>`.
 
-Last run: 2026-12-04.
+Last run: 2026-12-04 ([workflow run](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47445653569)).
 
 | Platform | Target | Kernel | Result | BTF | BPF LSM active | Failed phases |
 |---|---|---|---|---|---|---|
-| Linux 5.15 LTS (upstream) | `linux-5.15` | ? | not run | ? | ? | - |
-| Linux 6.1 LTS (upstream) | `linux-6.1` | ? | not run | ? | ? | - |
-| Linux 6.6 LTS (upstream) | `linux-6.6` | ? | not run | ? | ? | - |
-| Linux 6.12 LTS (upstream) | `linux-6.12` | ? | not run | ? | ? | - |
-| Linux 7.2 stable (upstream) | `linux-stable` | ? | not run | ? | ? | - |
-| Ubuntu 22.04 LTS | `ubuntu-22.04` | ? | not run | ? | ? | - |
-| Ubuntu 24.04 LTS | `ubuntu-24.04` | ? | not run | ? | ? | - |
-| Debian 12 | `debian-12` | ? | not run | ? | ? | - |
-| Rocky Linux 9 (RHEL 9 kernel) | `rocky-9` | ? | not run | ? | ? | - |
+| Linux 5.15 LTS (upstream) | `linux-5.15` | 5.15.223 | ✅ pass | yes | yes | - |
+| Linux 6.1 LTS (upstream) | `linux-6.1` | 6.1.190 | ✅ pass | yes | yes | - |
+| Linux 6.6 LTS (upstream) | `linux-6.6` | 6.6.160 | ✅ pass | yes | yes | - |
+| Linux 6.12 LTS (upstream) | `linux-6.12` | 6.12.114 | ✅ pass | yes | yes | - |
+| Linux 7.2 stable (upstream) | `linux-stable` | 7.2.12 | ✅ pass | yes | yes | - |
+| Ubuntu 22.04 LTS | `ubuntu-22.04` | 5.15.0-203-generic | ✅ pass | yes | no | - |
+| Ubuntu 24.04 LTS | `ubuntu-24.04` | 6.8.0-147-generic | ✅ pass | yes | no | - |
+| Debian 12 | `debian-12` | 6.1.0-57-amd64 | ✅ pass | yes | yes | - |
+| Rocky Linux 9 (RHEL 9 kernel) | `rocky-9` | 5.14.0-741.22.1.el9_9.x86_64 | ❌ fail | yes | yes | learn-generate-enforce |
+
+## Kernel features
+
+As the agent detected them at start (`nexwarden status`).
+
+| Feature | `linux-5.15` | `linux-6.1` | `linux-6.6` | `linux-6.12` | `linux-stable` | `ubuntu-22.04` | `ubuntu-24.04` | `debian-12` | `rocky-9` |
+|---|---|---|---|---|---|---|---|---|---|
+| bpf_loop | no | yes | yes | yes | yes | no | yes | yes | yes |
+| bpf_lsm | yes | yes | yes | yes | yes | no | no | yes | yes |
+| bpf_token | no | no | no | yes | yes | no | no | no | yes |
+| btf | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| cgroup_v2 | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| dns_sniffer | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| host_pid_namespace | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| ima_file_hash | no | yes | yes | yes | yes | no | yes | yes | yes |
+| netkit | no | no | no | yes | yes | no | yes | no | yes |
+| ring_buffer | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| tcx | no | no | yes | yes | yes | no | yes | no | yes |
+| user_ringbuf | no | yes | yes | yes | yes | no | yes | yes | yes |
+
+## Failures
+
+- `rocky-9` learn-generate-enforce: diff of the generated policy blocks learned traffic: Replayed 27 flows observed by nexwardend against /tmp/nexwarden-it/generated.yaml (it-learned): WOULD BLOCK 8 flows (8 connections): CONNS  LAST SEEN             EXECUTABLE         USER    DIR       PROTO  PEER                                     
 
 ## Targets
 
