@@ -9,14 +9,16 @@
 //!
 //! 1. Attribution: `curl https://1.1.1.1` and `nc -u 8.8.8.8 53` must each produce a
 //!    connect event carrying the right tgid, comm and destination.
-//! 2. Enforcement: a classified Python process (identity 4242) is denied without a
+//! 2. Alerts, export and metrics: each built-in detection fires on real events,
+//!    alerts reach a file sink and a signed webhook, and `/metrics` counts them.
+//! 3. Enforcement: a classified Python process (identity 4242) is denied without a
 //!    rule, allowed by a matching /24 rule, denied by a non-matching rule, and
 //!    allowed-but-flagged in audit mode.
-//! 3. Learn -> generate -> enforce with the CLI.
-//! 4. `dns:` rules: an answer a process reads (kernel recvmsg hook + sniffer)
+//! 4. Learn -> generate -> enforce with the CLI.
+//! 5. `dns:` rules: an answer a process reads (kernel recvmsg hook + sniffer)
 //!    opens the name's addresses for that process's identity only; with
 //!    `dns.resolve` the agent's own resolution opens them for every selected one.
-//! 5. Control plane: `policy apply` twice, `policy rollback`, `mode`, read-only
+//! 6. Control plane: `policy apply` twice, `policy rollback`, `mode`, read-only
 //!    access for the nexwarden group, root-only mutations, and the audit log.
 //!
 //! Events carry host (initial PID namespace) tgids, and the test may itself run in a
@@ -56,8 +58,78 @@ fn config_toml_dns(mode: &str, resolve: bool) -> String {
     format!(
         "[agent]\nmode = \"{mode}\"\nstate_dir = \"{DIR}/state\"\npin_dir = \"{PIN_DIR}\"\n\
          [sink]\nstdout_events = true\n[policy]\npath = \"{DIR}/policy.yaml\"\n[api]\nsocket = \"{DIR}/api.sock\"\n\
-         [dns]\nresolve = {resolve}\n"
+         [dns]\nresolve = {resolve}\n\
+         [metrics]\nenabled = true\nlisten = \"127.0.0.1:{METRICS_PORT}\"\nmap_usage_interval_secs = 1\n\
+         [alerts]\nthreat_intel_file = \"{DIR}/intel.txt\"\n\
+         [[sink.file]]\nname = \"it-file\"\npath = \"{DIR}/export/events.jsonl\"\n\
+         events = [\"exec\", \"exit\", \"connect\", \"alert\"]\nflush_ms = 100\n\
+         [[sink.webhook]]\nname = \"it-hook\"\nurl = \"http://127.0.0.1:{HOOK_PORT}/hook\"\n\
+         secret_file = \"{DIR}/hook.secret\"\nevents = [\"alert\"]\nflush_ms = 100\n"
     )
+}
+
+/// Prometheus endpoint and webhook receiver of the integration phase.
+const METRICS_PORT: u16 = 19475;
+const HOOK_PORT: u16 = 19476;
+/// Threat-intel range (TEST-NET-1) for the `threat_intel` rule.
+const INTEL_NET: &str = "192.0.2.0/24";
+
+/// One webhook request: (lowercase headers, body).
+type Hook = (Vec<(String, String)>, Vec<u8>);
+
+/// A minimal HTTP/1.1 receiver for the webhook sink, answering 200 to everything.
+fn hook_receiver() -> anyhow::Result<std::sync::Arc<std::sync::Mutex<Vec<Hook>>>> {
+    use std::io::Read as _;
+    let l =
+        std::net::TcpListener::bind(("127.0.0.1", HOOK_PORT)).context("webhook receiver port")?;
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let all = std::sync::Arc::clone(&got);
+    std::thread::spawn(move || {
+        for conn in l.incoming().map_while(Result::ok) {
+            let got = std::sync::Arc::clone(&all);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let mut w = conn.try_clone()?;
+                let mut r = BufReader::new(conn);
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line)? == 0 {
+                        return Ok(());
+                    }
+                    let mut headers = Vec::new();
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h)?;
+                        let h = h.trim_end();
+                        if h.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                        }
+                    }
+                    let len = headers
+                        .iter()
+                        .find(|(k, _)| k == "content-length")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    r.read_exact(&mut body)?;
+                    if let Ok(mut g) = got.lock() {
+                        g.push((headers, body));
+                    }
+                    w.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")?;
+                }
+            });
+        }
+    });
+    Ok(got)
+}
+
+/// Value of the series `series` (name plus labels, exactly as exposed).
+fn metric(text: &str, series: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Writes the config and sends SIGHUP.
@@ -152,6 +224,12 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     // Read-only API access is for this group (the agent looks it up at start).
     let _ = Command::new("groupadd").args(["-f", GROUP]).status();
     std::fs::write(format!("{DIR}/config.toml"), config_toml("audit"))?;
+    std::fs::write(
+        format!("{DIR}/intel.txt"),
+        format!("# test feed\n{INTEL_NET}\n"),
+    )?;
+    std::fs::write(format!("{DIR}/hook.secret"), "it-secret\n")?;
+    let hooks = hook_receiver()?;
     let (agent, events) = start_agent(agent)?;
     let me = Events {
         rx: events,
@@ -159,6 +237,7 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     }
     .with_host_tgid()?;
     me.attribution()?;
+    me.alerts_export_metrics(&hooks)?;
     me.enforcement()?;
     me.learn_generate_enforce(agent.0.id(), cli)?;
     me.dns_rules(agent.0.id(), cli)?;
@@ -311,6 +390,186 @@ impl Events {
             "nc event: {ev}"
         );
         println!("ok  nc -u 8.8.8.8 53      -> {ev}");
+        Ok(())
+    }
+
+    /// The built-in detections fire on real kernel events (audit mode), reach the
+    /// file and webhook sinks, and show up on the Prometheus endpoint.
+    fn alerts_export_metrics(&self, hooks: &std::sync::Mutex<Vec<Hook>>) -> anyhow::Result<()> {
+        let alert = |rule: &str, tgid: u64| -> anyhow::Result<Value> {
+            let a = self
+                .wait_for(T, |v| {
+                    v["event"] == "alert" && v["rule"] == rule && v["tgid"] == tgid
+                })
+                .with_context(|| format!("no {rule} alert for tgid {tgid}"))?;
+            println!("ok  alert {rule}: {}", a["summary"]);
+            Ok(a)
+        };
+        // A server binary run from /tmp: its first outbound connection is new, and it
+        // uses the network from a temporary location.
+        let bin = format!("{DIR}/bin");
+        std::fs::create_dir_all(&bin)?;
+        let nc = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v nc"])
+                .output()?
+                .stdout,
+        )?;
+        let sshd = format!("{bin}/sshd");
+        std::fs::copy(nc.trim(), &sshd).context("copying nc")?;
+        let mut cmd = Command::new(&sshd);
+        cmd.args(["-u", "-w1", "127.0.0.2", "9"])
+            .stdin(Stdio::null());
+        let (child, tgid) = self.spawn(&mut cmd, "sshd")?;
+        let _g = Guard(child);
+        // Both rules fire on the same event, in rule order.
+        alert("server_first_outbound", tgid)?;
+        alert("temp_exe_network", tgid)?;
+
+        // A connection to an address in the threat-intel file.
+        let mut cmd = Command::new("nc");
+        cmd.args(["-u", "-w1", "192.0.2.10", "9"])
+            .stdin(Stdio::null());
+        let (child, tgid) = self.spawn(&mut cmd, "nc")?;
+        let _g = Guard(child);
+        let a = alert("threat_intel", tgid)?;
+        ensure!(
+            a["indicator"] == "192.0.2.10" && a["severity"] == "critical",
+            "{a}"
+        );
+
+        // A new listening port: the kernel's listen event, then the alert.
+        let port = 19477;
+        let mut cmd = Command::new("nc");
+        cmd.args(["-l", "127.0.0.1", &port.to_string()])
+            .stdin(Stdio::null());
+        let (child, tgid) = self.spawn(&mut cmd, "nc")?;
+        let _g = Guard(child);
+        let local = format!("127.0.0.1:{port}");
+        self.wait_for(T, |v| {
+            v["event"] == "connect"
+                && v["hook"] == "listen"
+                && v["tgid"] == tgid
+                && v["local"] == local.as_str()
+        })
+        .with_context(|| format!("no listen event for nc (tgid {tgid}) on {local}"))?;
+        alert("new_listener", tgid)?;
+
+        // A raw socket from a process not on the allow list.
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import socket, time; socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP); time.sleep(1)"]);
+        let (child, tgid) = self.spawn(&mut cmd, "python3")?;
+        let _g = Guard(child);
+        alert("raw_socket", tgid)?;
+
+        // The webhook sink delivered every alert, signed.
+        let rules = [
+            "server_first_outbound",
+            "temp_exe_network",
+            "threat_intel",
+            "new_listener",
+            "raw_socket",
+        ];
+        let deadline = Instant::now() + T;
+        loop {
+            let got = hooks.lock().map(|h| h.clone()).unwrap_or_default();
+            let alerts: Vec<Value> = got
+                .iter()
+                .filter_map(|(_, b)| serde_json::from_slice::<Vec<Value>>(b).ok())
+                .flatten()
+                .collect();
+            if rules.iter().all(|r| alerts.iter().any(|a| a["rule"] == *r)) {
+                let (headers, _) = &got[0];
+                let h = |k: &str| {
+                    headers
+                        .iter()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.as_str())
+                };
+                ensure!(
+                    h("x-nexwarden-signature").is_some_and(|s| s.starts_with("v1=")),
+                    "{headers:?}"
+                );
+                ensure!(h("x-nexwarden-schema") == Some("native/1.0"), "{headers:?}");
+                ensure!(
+                    alerts.iter().all(|a| a["event"] == "alert"),
+                    "only alerts go to the webhook"
+                );
+                println!(
+                    "ok  webhook sink: {} requests, {} alerts, signed",
+                    got.len(),
+                    alerts.len()
+                );
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "webhook got {} alerts: {alerts:?}",
+                alerts.len()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // The file sink has the raw events too, stamped with the schema.
+        let file = std::fs::read_to_string(format!("{DIR}/export/events.jsonl"))
+            .context("file sink output")?;
+        let lines: Vec<Value> = file
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        for kind in ["exec", "connect", "alert"] {
+            ensure!(
+                lines.iter().any(|v| v["event"] == kind),
+                "file sink has no {kind} event"
+            );
+        }
+        ensure!(
+            lines.iter().all(|v| v["schema_version"] == "1.0"
+                && v["id"].is_string()
+                && v["host"].is_string()),
+            "unstamped event in the file sink"
+        );
+        ensure!(
+            lines.iter().any(|v| v["hook"] == "listen"),
+            "file sink has no listen event"
+        );
+        println!("ok  file sink: {} events", lines.len());
+
+        // The Prometheus endpoint counts all of it.
+        let deadline = Instant::now() + T;
+        loop {
+            let out = Command::new("curl")
+                .args([
+                    "-sS",
+                    "--max-time",
+                    "5",
+                    &format!("http://127.0.0.1:{METRICS_PORT}/metrics"),
+                ])
+                .output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let at_least = |series: &str, n: f64| metric(&text, series).is_some_and(|v| v >= n);
+            let ok = at_least("nexwarden_events_total{type=\"connect4\"}", 1.0)
+                && at_least("nexwarden_events_total{type=\"listen\"}", 1.0)
+                && at_least("nexwarden_events_total{type=\"exec\"}", 1.0)
+                && rules
+                    .iter()
+                    .all(|r| at_least(&format!("nexwarden_alerts_total{{rule=\"{r}\"}}"), 1.0))
+                && at_least(
+                    "nexwarden_sink_sent_total{sink=\"it-hook\",type=\"webhook\"}",
+                    5.0,
+                )
+                && at_least("nexwarden_sink_up{sink=\"it-file\",type=\"file\"}", 1.0)
+                && at_least("nexwarden_map_entries{map=\"IDENTITY\"}", 1.0)
+                && at_least("nexwarden_map_capacity{map=\"IDENTITY\"}", 1.0)
+                && metric(&text, "nexwarden_mode{mode=\"audit\"}") == Some(1.0)
+                && metric(&text, "nexwarden_ringbuf_dropped_total").is_some();
+            if ok {
+                println!("ok  metrics: events, alerts, sinks, map usage and mode on /metrics");
+                break;
+            }
+            ensure!(Instant::now() < deadline, "metrics never matched:\n{text}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
         Ok(())
     }
 
