@@ -105,6 +105,19 @@ enforce.
   The other requests on the connection are delayed while TCP retransmits the
   dropped segment. If your HMI marks a device as failed after one timeout,
   expect alarms on the HMI for each blocked write.
+- **Start-up race.** A process is unknown to the agent until its exec is
+  classified, which usually takes well under a second. An enforced guard refuses
+  unknown processes, so a client that connects right after it starts can get
+  `EPERM` even when a rule allows it. The connection succeeds once the process is
+  classified.
+  - Clients that keep running and retry (most HMIs and SCADA drivers) recover on
+    their next attempt.
+  - One-shot tools and scripts that connect once and exit fail. Examples are a
+    historian export job or an engineering tool's upload command. Make them
+    retry a refused connect (the lab's `CONNECT_RETRIES` does this), or start
+    them early enough to be classified first.
+  - In the audit phase, look for `ot_guard` events from processes that a rule
+    selects. These are what this race would refuse once the guard is enforced.
 
 Never enforce a guard on a path that carries a **safety function** (SIS, trip
 signals, interlocks) without the plant's process-safety sign-off. Keep those
