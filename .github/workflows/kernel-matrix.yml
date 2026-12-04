@@ -1,0 +1,145 @@
+name: Kernel matrix
+
+# The integration suite on real kernels in VMs: upstream LTS and stable kernels
+# (little-vm-helper images) and distro kernels (cloud images with their own
+# systemd). Targets are defined in xtask/src/matrix.rs; one row reproduces with
+# `cargo xtask kernel-test <target>`. On main, the results are published to
+# docs/COMPATIBILITY.md.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "*.md"]
+  pull_request:
+    paths:
+      - "nexwarden-ebpf/**"
+      - "nexwarden-common/**"
+      - "nexwarden-agent/**"
+      - "nexwarden-cli/**"
+      - "nexwarden-policy/**"
+      - "packaging/**"
+      - "xtask/**"
+      - "Cargo.lock"
+      - ".github/workflows/kernel-matrix.yml"
+  schedule:
+    - cron: "0 3 * * 1" # weekly: distro images and kernels move under us
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  MUSL: target/x86_64-unknown-linux-musl/release
+
+concurrency:
+  group: kernel-matrix-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: musl
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Static guest binaries
+        run: cargo build --release --target x86_64-unknown-linux-musl -p nexwarden-agent -p nexwarden-cli -p xtask
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest-bins
+          path: |
+            ${{ env.MUSL }}/nexwardend
+            ${{ env.MUSL }}/nexwarden
+            ${{ env.MUSL }}/xtask
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["linux-5.15", "linux-6.1", "linux-6.6", "linux-6.12", "linux-stable", "ubuntu-22.04", "ubuntu-24.04", "debian-12", "rocky-9"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-bins
+          path: ${{ env.MUSL }}
+      - run: chmod +x "$MUSL"/*
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: QEMU and tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils genisoimage zstd
+      - name: lvh
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          version=$(sed -n 's/^pub const LVH_VERSION: &str = "\(.*\)";/\1/p' xtask/src/lvh.rs)
+          cid=$(docker create "quay.io/lvh-images/lvh:$version")
+          docker cp "$cid:/usr/bin/lvh" /tmp/lvh && docker rm "$cid"
+          sudo install -m 0755 /tmp/lvh /usr/local/bin/lvh
+      - name: Cache key (cloud images refresh monthly)
+        id: key
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/vm/*.img
+            target/vm/*.qcow2
+            target/lvh/**/*.qcow2
+          key: vm-${{ matrix.target }}-${{ hashFiles('xtask/src/matrix.rs') }}-${{ steps.key.outputs.month }}
+      - run: ${{ env.MUSL }}/xtask kernel-test ${{ matrix.target }} --no-build
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compat-${{ matrix.target }}
+          path: target/compat/${{ matrix.target }}.json
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: console-${{ matrix.target }}
+          path: |
+            target/vm/console.log
+            target/lvh/console.log
+          if-no-files-found: ignore
+
+  # docs/COMPATIBILITY.md from every row, also when some failed.
+  publish:
+    needs: [build, test]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-bins
+          path: ${{ env.MUSL }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: compat-*
+          path: target/compat
+          merge-multiple: true
+      - run: chmod +x "$MUSL/xtask" && "$MUSL/xtask" compat-report --dir target/compat --out docs/COMPATIBILITY.md
+      - run: cat docs/COMPATIBILITY.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compatibility
+          path: docs/COMPATIBILITY.md
+      - name: Commit to main
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          git diff --quiet docs/COMPATIBILITY.md && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/COMPATIBILITY.md
+          git commit -m "docs: update kernel compatibility table"
+          git pull --rebase origin main
+          git push origin HEAD:main

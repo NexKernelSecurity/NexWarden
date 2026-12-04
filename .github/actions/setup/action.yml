@@ -1,0 +1,39 @@
+name: Rust toolchains
+description: >
+  Stable (rust-toolchain.toml), the pinned eBPF nightly with rust-src, bpf-linker,
+  and a build cache. Inputs add the musl target or tools.
+inputs:
+  ebpf:
+    description: Install the eBPF nightly and bpf-linker (needed to build nexwarden-agent).
+    default: "true"
+  tools:
+    description: Comma-separated cargo tools for taiki-e/install-action (e.g. cargo-audit,cargo-llvm-cov).
+    default: ""
+  cache-key:
+    description: Extra key for the build cache.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Toolchains
+      shell: bash
+      run: |
+        rustup show active-toolchain || rustup toolchain install
+        nightly=$(sed -n 's/^NEXWARDEN_EBPF_TOOLCHAIN = "\(.*\)"/\1/p' .cargo/config.toml)
+        echo "NIGHTLY=$nightly" >> "$GITHUB_ENV"
+        if [ "${{ inputs.ebpf }}" = true ]; then
+          rustup toolchain install "$nightly" --profile minimal --component rust-src
+        fi
+    - name: bpf-linker
+      if: inputs.ebpf == 'true'
+      shell: bash
+      run: |
+        curl -sSfL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+          | sudo tar --zstd -xf - -C /usr/local/bin
+    - if: inputs.tools != ''
+      uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tools }}
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.cache-key }}

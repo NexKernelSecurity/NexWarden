@@ -39,7 +39,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{
     EnvFilter, layer::SubscriberExt as _, reload, util::SubscriberInitExt as _,
 };
@@ -184,7 +184,18 @@ async fn run(
     notifier: &ops::Notifier,
 ) -> anyhow::Result<()> {
     let kv = ops::kernel_version()?;
-    let needs = ops::required(kv);
+    let paranoid = ops::perf_event_paranoid();
+    let needs = ops::required(kv, paranoid);
+    if ops::drop_unless_needed(&needs, caps::Capability::CAP_SYS_ADMIN)
+        .context("dropping CAP_SYS_ADMIN")?
+    {
+        debug!(paranoid, "CAP_SYS_ADMIN not needed on this kernel, dropped");
+    } else if kv >= (5, 8) && paranoid > 2 {
+        info!(
+            paranoid,
+            "kernel.perf_event_paranoid > 2: keeping CAP_SYS_ADMIN until the tracepoints are attached"
+        );
+    }
     ops::check_caps(&needs)?;
     // The DNS sniffer needs CAP_NET_RAW only to open its socket, so it is opened
     // before capabilities are dropped; without it, dns: rules still resolve.

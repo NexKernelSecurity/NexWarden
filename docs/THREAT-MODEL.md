@@ -167,7 +167,15 @@ perf_event_open` minus `@mount @swap @reboot @raw-io @module @obsolete
 read-only, bpffs included, so the agent could not pin its maps and links.
 
 `systemd-analyze security nexwardend` (systemd 259): **3.5 OK**, down from 4.9
-before this hardening. The remaining exposure is inherent: root (bpffs), `CAP_BPF`,
+before this hardening, without `CAP_SYS_ADMIN` in the bounding set. The unit now
+lists it, which `systemd-analyze` scores as a large exposure: Debian kernels
+default to `kernel.perf_event_paranoid=3`, where attaching tracepoints needs
+`CAP_SYS_ADMIN`. The agent drops it right after parsing its config when paranoid ≤ 2,
+and otherwise right after attaching (`ops::drop_unless_needed`, `drop_caps`).
+So config parsing always runs with it, and on Debian so do the store, program
+loading and attach: about a second in which a bug in startup code runs with
+`CAP_SYS_ADMIN`. Attaching through
+raw tracepoints, which needs no `perf_event_open`, would remove it. The remaining exposure is inherent: root (bpffs), `CAP_BPF`,
 `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (reading `/proc/<pid>/exe` of every
 process), `CAP_NET_ADMIN` (cgroup attach), `AF_PACKET` (DNS sniffing, optional),
 the host network and the full process tree. `cargo xtask vm-test` prints the

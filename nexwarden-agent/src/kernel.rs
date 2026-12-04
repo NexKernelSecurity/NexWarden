@@ -154,6 +154,16 @@ impl Kernel {
     pub fn load(cfg: &Config, agent_tgid: Option<u32>) -> anyhow::Result<Self> {
         let tfs = tracefs::root().context("tracefs not mounted (/sys/kernel/tracing)")?;
         let fork_child_pid = tracefs::locate(&tfs, "sched", "sched_process_fork", "child_pid", 4)?;
+        let mut shifts = Vec::new();
+        for &(name, global) in tracefs::SHIFT_GLOBALS {
+            let Some(&(cat, ..)) = tracefs::EXPECTED.iter().find(|e| e.1 == name) else {
+                anyhow::bail!("no expected layout for {name}");
+            };
+            // A missing or different event fails when its program attaches.
+            if let Ok(s) = tracefs::verify(&tfs, cat, name) {
+                shifts.push((global, s));
+            }
+        }
         // Without the event the program is not attached, so the default is unused.
         let uring_opcode = URING_EVENTS
             .iter()
@@ -169,7 +179,11 @@ impl Kernel {
             );
         }
         pin_prefix[..prefix.len()].copy_from_slice(prefix.as_bytes());
-        let ebpf = EbpfLoader::new()
+        let mut loader = EbpfLoader::new();
+        for (global, s) in &shifts {
+            loader.override_global(global, s, true);
+        }
+        let ebpf = loader
             .map_max_entries(maps::EVENTS, cfg.agent.ringbuf_bytes)
             .override_global("FORK_CHILD_PID", &fork_child_pid, true)
             .override_global("URING_OPCODE", &uring_opcode, true)

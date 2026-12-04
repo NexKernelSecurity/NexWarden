@@ -8,6 +8,7 @@
 |---|---|---|
 | `CAP_BPF` | Creating maps and loading programs. Also every later `bpf()` call: reading and writing `IDENTITY`, `MODE` and `PROCESS_TABLE`. With `kernel.unprivileged_bpf_disabled` set (the default everywhere), every `bpf()` command requires it. | yes |
 | `CAP_PERFMON` | Loading tracing programs (tracepoints using `bpf_probe_read_kernel*`) and attaching tracepoints through `perf_event_open`. | no |
+| `CAP_SYS_ADMIN` (only with `kernel.perf_event_paranoid` > 2) | Attaching tracepoints. Debian's kernel adds a paranoid level 3 (its default) at which `perf_event_open` requires `CAP_SYS_ADMIN`, not `CAP_PERFMON`. On every other host (paranoid ≤ 2) the agent drops it as soon as it has parsed its config, before it opens the store or loads any program. | no |
 | `CAP_NET_ADMIN` | Loading `cgroup/sock_addr` and `cgroup/sock_create` programs and linking them to the root cgroup. | no |
 | `CAP_SYS_PTRACE` | Reading `/proc/<pid>/exe` of processes owned by other users or holding capabilities the agent lacks. The kernel applies a ptrace-read check to that link. Opening it to hash the running binary goes through the same check. | yes |
 | `CAP_DAC_READ_SEARCH` | Hashing binaries the agent's uid cannot read (for example `0700` programs owned by service users), and reading container runtime state (`/var/lib/docker`, `/run/containerd`) on hosts that restrict it. | yes |
@@ -18,7 +19,7 @@ So the runtime set is `CAP_BPF`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. The
 
 ## Not needed
 
-- **`CAP_SYS_ADMIN`** is only needed before Linux 5.8, which split `CAP_BPF` and `CAP_PERFMON` out of it. The check would require it on such a kernel, but 5.15 is the supported minimum.
+- **`CAP_SYS_ADMIN`**, apart from the Debian case above, is only needed before Linux 5.8, which split `CAP_BPF` and `CAP_PERFMON` out of it. The check would require it on such a kernel, but 5.15 is the supported minimum.
 - **`CAP_SYS_RESOURCE`** is only needed before 5.11. Those kernels charge BPF memory to `RLIMIT_MEMLOCK`, which the agent then raises (`setrlimit`). From 5.11, BPF memory is charged to the memory cgroup instead. On 5.8–5.10 the check requires it; on 5.15+ it doesn't.
 - **`CAP_DAC_OVERRIDE`** isn't needed: everything the agent writes (`/var/lib/nexwarden`, `/sys/fs/bpf/nexwarden`) is owned by uid 0.
 - **Other network capabilities** aren't needed: the agent only makes plain DNS queries to the configured nameservers (to resolve `dns:` rule names) and listens on a local unix socket for the CLI.
@@ -34,14 +35,14 @@ agent's maps, programs, links or pins: tools such as `bpftool map dump pinned
 ## systemd unit
 
 `packaging/nexwardend.service` sets:
-- `CapabilityBoundingSet` to exactly the seven capabilities above, an empty `AmbientCapabilities`, and `NoNewPrivileges=yes`.
+- `CapabilityBoundingSet` to exactly the eight capabilities above, an empty `AmbientCapabilities`, and `NoNewPrivileges=yes`.
 - `ProtectSystem=strict`, with writes allowed only to `/sys/fs/bpf` and the state, runtime and logs directories; `ProtectHome=read-only` (binaries under `/home` stay hashable).
 - `SystemCallFilter=@system-service bpf perf_event_open` minus `@mount @swap @reboot @raw-io @module @obsolete @cpu-emulation`, failing with `EPERM`.
 - `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `PrivateDevices`, `PrivateIPC`, `PrivateTmp`, `MemoryDenyWriteExecute` and related sandboxing.
 - Resource limits: `MemoryHigh=384M`, `MemoryMax=512M`, `CPUQuota=100%`, `TasksMax=512`.
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET`: sd_notify and the CLI socket, DNS lookups for `dns:` rules, and the DNS sniffer.
 
-`systemd-analyze security nexwardend` rates it 3.5 (OK); the remaining exposure is explained in docs/THREAT-MODEL.md.
+`systemd-analyze security nexwardend` rates it worse than the 3.5 (OK) it had before `CAP_SYS_ADMIN` was added, because it only looks at the declared bounding set; it cannot see that the agent drops `CAP_SYS_ADMIN` at startup wherever it is not needed. The remaining exposure is explained in docs/THREAT-MODEL.md.
 - `RuntimeDirectory=nexwarden` (mode 0700), holding the CLI socket (mode 0600).
 - `Type=notify` with `WatchdogSec=30`.
 

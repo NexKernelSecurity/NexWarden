@@ -15,11 +15,13 @@ WatchdogSec=30
 TimeoutStopSec=30
 
 # Root uid (owns bpffs pins and the state dir), but only these capabilities.
-# nexwardend drops CAP_PERFMON, CAP_NET_ADMIN, CAP_NET_RAW and CAP_CHOWN itself once the
+# CAP_SYS_ADMIN is only for kernel.perf_event_paranoid > 2 (Debian's default 3:
+# perf_event_open, used to attach tracepoints, then needs it); elsewhere nexwardend
+# drops it first thing. It drops CAP_SYS_ADMIN, CAP_PERFMON, CAP_NET_ADMIN, CAP_NET_RAW and CAP_CHOWN itself once the
 # programs are attached, the DNS sniffer socket is open and the API socket is given to
 # the nexwarden group (packaging/nexwarden.sysusers.conf).
 User=root
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_RAW CAP_CHOWN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_RAW CAP_CHOWN
 AmbientCapabilities=
 NoNewPrivileges=yes
 # Only needed on kernels < 5.11 (BPF memory charged to RLIMIT_MEMLOCK); harmless later.

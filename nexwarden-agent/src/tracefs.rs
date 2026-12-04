@@ -11,7 +11,9 @@ use anyhow::{Context as _, bail};
 /// (field name, offset, size) as the eBPF side reads them.
 pub type Field = (&'static str, usize, usize);
 
-/// Tracepoints whose fields the eBPF programs read, with the expected layout.
+/// Tracepoints whose fields the eBPF programs read, with upstream's layout. A kernel
+/// may move every field of a record by the same amount (RHEL 9's longer common
+/// header): [`verify`] measures that, and it goes to the program's `*_SHIFT` global.
 pub const EXPECTED: &[(&str, &str, &[Field])] = &[
     ("sched", "sched_process_exec", &[("filename", 8, 4)]),
     // child_pid moved in newer kernels: found at load time with `locate`.
@@ -58,8 +60,17 @@ pub fn root() -> Option<PathBuf> {
         .find(|p| p.join("events").is_dir())
 }
 
-/// Checks one tracepoint against [`EXPECTED`].
-pub fn verify(root: &Path, category: &str, name: &str) -> anyhow::Result<()> {
+/// The eBPF global holding each record's shift (see [`EXPECTED`]).
+pub const SHIFT_GLOBALS: &[(&str, &str)] = &[
+    ("sched_process_exec", "EXEC_SHIFT"),
+    ("inet_sock_set_state", "ISS_SHIFT"),
+    ("sys_enter_socket", "SOCKET_SHIFT"),
+    ("sys_enter_ptrace", "PTRACE_SHIFT"),
+    ("sys_enter_process_vm_writev", "VM_WRITEV_SHIFT"),
+];
+
+/// Checks one tracepoint against [`EXPECTED`] and returns its shift.
+pub fn verify(root: &Path, category: &str, name: &str) -> anyhow::Result<u32> {
     let Some((_, _, fields)) = EXPECTED
         .iter()
         .find(|(c, n, _)| *c == category && *n == name)
@@ -73,17 +84,23 @@ pub fn verify(root: &Path, category: &str, name: &str) -> anyhow::Result<()> {
         .with_context(|| format!("{category}/{name} layout differs from the compiled eBPF program"))
 }
 
-fn check(format: &str, fields: &[Field]) -> anyhow::Result<()> {
+/// The shift of the record's fields from [`EXPECTED`]: measured on the first field,
+/// never negative, and the same for every field.
+fn check(format: &str, fields: &[Field]) -> anyhow::Result<u32> {
+    let mut shift = None;
     for &(want, off, size) in fields {
-        match parse(format).find(|(n, _, _)| *n == want) {
-            Some((_, o, s)) if o == off && s == size => {}
-            Some((_, o, s)) => {
-                bail!("field {want}: offset {o} size {s}, expected offset {off} size {size}")
-            }
-            None => bail!("field {want} missing"),
+        let Some((_, o, s)) = parse(format).find(|(n, _, _)| *n == want) else {
+            bail!("field {want} missing");
+        };
+        let d = *shift.get_or_insert(o.saturating_sub(off));
+        if s != size || o != off + d {
+            bail!(
+                "field {want}: offset {o} size {s}, expected offset {} size {size}",
+                off + d
+            );
         }
     }
-    Ok(())
+    Ok(u32::try_from(shift.unwrap_or(0))?)
 }
 
 /// Offset of `field` (which must be `size` bytes) in a tracepoint record, for the
@@ -155,7 +172,7 @@ format:
 
     #[test]
     fn accepts_matching_layout() {
-        check(ISS, expected("inet_sock_set_state")).unwrap();
+        assert_eq!(check(ISS, expected("inet_sock_set_state")).unwrap(), 0);
         let exec = "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;";
         check(exec, expected("sched_process_exec")).unwrap();
     }
@@ -170,6 +187,29 @@ format:
         assert_eq!(find(new, "child_pid", 4).unwrap(), 20);
         assert!(find(new, "child_pid", 8).is_err());
         assert!(find(new, "parent_pid", 4).is_err());
+    }
+
+    #[test]
+    fn accepts_a_uniformly_shifted_record() {
+        // RHEL 9: 12-byte common header.
+        let exec = "	field:__data_loc char[] filename;	offset:12;	size:4;	signed:0;";
+        assert_eq!(check(exec, expected("sched_process_exec")).unwrap(), 4);
+        let mut iss = String::new();
+        for l in ISS.lines() {
+            iss.push_str(&match parse(l).next() {
+                Some((n, o, _)) if n != "common_type" => {
+                    l.replace(&format!("offset:{o};"), &format!("offset:{};", o + 8))
+                }
+                _ => l.to_owned(),
+            });
+            iss.push('\n');
+        }
+        assert_eq!(check(&iss, expected("inet_sock_set_state")).unwrap(), 8);
+        // Only some fields moved, or moved backwards: refused.
+        let partial = ISS.replace("daddr_v6[16];	offset:56", "daddr_v6[16];	offset:60");
+        assert!(check(&partial, expected("inet_sock_set_state")).is_err());
+        let back = exec.replace("offset:12", "offset:4");
+        assert!(check(&back, expected("sched_process_exec")).is_err());
     }
 
     #[test]

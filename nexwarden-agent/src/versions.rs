@@ -9,7 +9,7 @@
 //! - `<n>.json`: who applied it, when, from where,
 //! - `current`: the version in use.
 //!
-//! The last [`KEEP`] versions are kept (never the current one is removed). Once a
+//! The last [`KEEP`](crate::versions::KEEP) versions are kept (never the current one is removed). Once a
 //! version has been applied it takes precedence over `policy.path` in the config.
 //! Every file is replaced by write-to-temporary + rename, so a crash leaves either
 //! the old or the new state.

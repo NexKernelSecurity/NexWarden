@@ -18,7 +18,8 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 | `nexwarden-api` | lib | Apache-2.0 | Control plane API: `proto/nexwarden/v1/agent.proto` (gRPC package `nexwarden.v1`, compiled by protox in `build.rs`, no `protoc`), generated tonic client/server, and the unix-socket client `connect`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI (docs/CLI.md): `status`, `mode`, `events`, `procs`, `flows`, `ot assets`, `policy generate/validate/lint/diff/apply/rollback/list/schema`, `doctor`. Commands live in `src/cli.rs` (clap + std only: `build.rs` includes it to generate completions and man pages). Snapshot tests (insta) against a mock API server. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes and minisign signatures (`sign.rs`), JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
-| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
+| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test [--all] | integration-test | vm-test | kernel-test | compat-report | bench | coverage | fuzz | changelog-check | ot-lab-test`. Every CI job is one of these (docs/TESTING.md); the kernel matrix is defined in `src/matrix.rs`. |
+| `nexwarden-bench` (`bench/`) | bin | Apache-2.0 | Performance harness: connect() latency, CPU and memory with and without the agent, head vs base comparison (docs/PERFORMANCE.md). Run through `cargo xtask bench`. |
 
 Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what NexWarden defends against, and what not, in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md). Keep the threat model honest when adding features or finding gaps.
 
@@ -47,11 +48,18 @@ cargo xtask build-ebpf                   # eBPF object only (fast kernel-side ch
 cargo xtask run                          # build, then sudo -E nexwardend
 RUST_LOG=debug cargo xtask run           # more logging
 cargo test                               # unit tests (== cargo xtask test)
+cargo xtask test --all                   # every CI check locally: static, unit, coverage, fuzz, kernel matrix, e2e, bench (docs/TESTING.md)
 cargo xtask soak                         # 1M-event pipeline soak (after 1.5M warm-up): memory must stay flat (CI runs it)
 cargo xtask integration-test             # root + real kernel, VM/container only (briefly enforces host-wide)
 NW_IT_VERBOSE=1 cargo xtask integration-test   # also print every event the test skips
 cargo xtask vm-test                      # integration-test inside a QEMU guest, Ubuntu 22.04 = kernel 5.15
-cargo xtask vm-test --image <url>        # another cloud image (its directory must serve SHA256SUMS)
+cargo xtask vm-test --image <url>        # another cloud image (its directory must serve SHA256SUMS, SHA512SUMS or CHECKSUM)
+cargo xtask kernel-test linux-6.12       # one row of the kernel matrix (xtask/src/matrix.rs) in a VM, report in <target>/compat/
+cargo xtask integration-test --phase dns --report r.json   # selected phases, JSON report for docs/COMPATIBILITY.md
+cargo xtask bench [--base origin/main]   # root; docs/PERFORMANCE.md; --modes audit on WSL2
+cargo xtask coverage                     # cargo-llvm-cov; fails if nexwarden-policy < 80%
+cargo xtask fuzz --secs 60 [target]      # seeds the corpora, runs the cargo-fuzz targets
+cargo xtask changelog-check              # user-visible change without a CHANGELOG.md entry fails
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check
@@ -59,7 +67,13 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|event|config>   # fuzz targets
 ```
 
-`vm-test` needs `qemu-system-x86`, `qemu-utils`, `genisoimage` and `musl-tools` (apt names; ring, the export sinks' TLS, compiles C for the static musl build), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI runs `vm-test` on every push and PR after the `check` job: the image is cached per month, and the console is uploaded as an artifact on failure.
+`vm-test` needs `qemu-system-x86`, `qemu-utils`, `genisoimage` and `musl-tools` (apt names; ring, the export sinks' TLS, compiles C for the static musl build), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI (`.github/workflows/`):
+- `ci.yml`, on every PR: checks, supply chain, CHANGELOG, coverage, fuzz build, and the benchmark gate.
+- `kernel-matrix.yml`: `kernel-test` for every target, publishing docs/COMPATIBILITY.md from `main`.
+- `fuzz.yml`, nightly: 15 minutes per target.
+- `e2e.yml`: the OT lab, plus learn -> generate -> enforce on the runner's kernel.
+
+Images are cached per month, and the console is uploaded as an artifact on failure. Upstream kernels in the matrix need the `lvh` CLI and `zstd` (docs/TESTING.md).
 
 `nexwarden-ebpf` is not a default member; never build it for the host target directly.
 
@@ -73,7 +87,7 @@ cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|even
 - Every public item is documented (`missing_docs` is on). Every `unsafe` block has a `// SAFETY:` comment.
 - `nexwarden-policy` stays free of eBPF/aya dependencies.
 - Shared kernel/user types live in `nexwarden-common`, are `#[repr(C)]`, have explicit padding, and implement `aya::Pod` behind `user`. Every new type gets a size/offset assert there.
-- No compiled-in kernel struct offsets in eBPF code (aya has no CO-RE field relocations). Use helpers, the `bpf_sock*` context ABI, or tracepoint fields. Every tracepoint field read must be listed in `nexwarden-agent/src/tracefs.rs` `EXPECTED`, so the layout is verified before attaching; a field that moves between kernels is instead found with `tracefs::locate` and passed to the program as a global before loading (`sched_process_fork` `child_pid`).
+- No compiled-in kernel struct offsets in eBPF code (aya has no CO-RE field relocations). Use helpers, the `bpf_sock*` context ABI, or tracepoint fields. Every tracepoint field read must be listed in `nexwarden-agent/src/tracefs.rs` `EXPECTED`, so the layout is verified before attaching; a field that moves between kernels is instead found with `tracefs::locate` and passed to the program as a global before loading (`sched_process_fork` `child_pid`). Kernels that move a whole record (RHEL 9's longer common header) are handled by the record's `*_SHIFT` global (`tracefs::SHIFT_GLOBALS`): every field must move by the same amount, or the program is refused.
 - Decision logic lives in `nexwarden_common::decide` (host-testable), not inline in programs.
 - Policy semantics live in `nexwarden_policy::eval`. The compiler must agree with them: keep the proptest `compiled_map_agrees_with_policy` green, and add a targeted test for any case it took long to find.
 - Policy changes reach the kernel only through the inactive bank plus a `policy_gen` flip (`policy::Engine::install`). Never write the active bank.
@@ -95,7 +109,7 @@ cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|even
 
 Minimum: **Linux 5.15 LTS with BTF** (`CONFIG_DEBUG_INFO_BTF=y`, `/sys/kernel/btf/vmlinux` present). The baseline gives tracepoints, kprobes/fentry, BPF ring buffer (5.8), cgroup `connect4/6`/`sendmsg` and `cgroup_skb` hooks, BPF LSM (5.7, needs `lsm=...,bpf` at boot) and `bpf_d_path` (5.10).
 
-The current programs use only features available on 5.15: cgroup sock_addr, sock_create and skb links (`cgroup_skb` Modbus inspection, `bpf_get_socket_cookie`), tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. `cargo xtask integration-test` passes on 5.15.0-203-generic (Ubuntu 22.04, via `cargo xtask vm-test`); on 6.6 (WSL2) the kernel phases pass, but the policy phases need a VM, since WSL2's /proc is not the host PID namespace and identities stay partial.
+The current programs use only features available on 5.15: cgroup sock_addr, sock_create and skb links (`cgroup_skb` Modbus inspection, `bpf_get_socket_cookie`), tracepoints, ring buffer, LRU hash, LPM trie, and `get_current_*` helpers in sock_addr/sock programs. `cargo xtask integration-test` passes on 5.15.0-203-generic (Ubuntu 22.04, via `cargo xtask vm-test`); on 6.6 (WSL2) the kernel phases pass, but the policy phases need a VM, since WSL2's /proc is not the host PID namespace and identities stay partial. The kernel matrix (upstream 5.15/6.1/6.6/6.12 LTS and stable, Ubuntu 22.04/24.04, Debian 12, Rocky 9) records per-kernel results in docs/COMPATIBILITY.md; Rocky/RHEL 9 ships a 5.14 kernel with backports, below the 5.15 baseline, and is tested as-is.
 
 Features that need newer kernels must detect support at runtime and degrade cleanly:
 
@@ -119,4 +133,5 @@ Document any new kernel requirement in this table.
 - [ ] `cargo test` passes; new logic has tests (programs that load are checked on a real kernel)
 - [ ] `cargo deny check` passes
 - [ ] Docs updated (rustdoc, CLAUDE.md, docs/ARCHITECTURE.md as relevant)
-- [ ] CHANGELOG.md entry under `[Unreleased]`
+- [ ] CHANGELOG.md entry under `[Unreleased]` (`cargo xtask changelog-check`)
+- [ ] Kernel-facing changes: the kernel matrix passes (`cargo xtask kernel-test <target>`, or CI)

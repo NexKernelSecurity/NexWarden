@@ -6,6 +6,19 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- CI and testing (docs/TESTING.md):
+  - `cargo xtask test --all` runs every CI check locally: static checks, unit tests, soak, coverage, fuzzing, the kernel matrix, the OT lab and the benchmark. It ends with a summary. Every CI job calls an xtask command.
+  - **Kernel matrix** (`kernel-matrix.yml`, `cargo xtask kernel-test <target>`): the integration suite runs in VMs on the following kernels. Results are published to docs/COMPATIBILITY.md (`cargo xtask compat-report`).
+    - Upstream, via little-vm-helper images: Linux 5.15, 6.1, 6.6 and 6.12 LTS, and 7.2 stable.
+    - Distro, from their own cloud images, also checking the systemd unit: Ubuntu 22.04 and 24.04, Debian 12, Rocky Linux 9.
+  - `integration-test` takes `--phase`, and `--report` writes per-phase results with the kernel features the agent detected. A failing phase no longer stops the later ones.
+  - **Benchmark** (`bench/`, `cargo xtask bench`, docs/PERFORMANCE.md): connect() p50/p99 with and without the agent; agent and in-kernel CPU at 1k, 10k and 50k connections/s; event and drop counters; memory. On every PR the base branch's agent is measured interleaved on the same runner, and CI fails on a regression over 10% (above a small noise floor).
+  - **Coverage** (`cargo xtask coverage`, cargo-llvm-cov) for the userspace crates, uploaded as a CI artifact. nexwarden-policy must stay at 80% or more (94% today).
+  - **Workflows:**
+    - `ci.yml` adds `cargo audit`, an explicit eBPF build, a documentation build with warnings denied, a fuzz-target build and a CHANGELOG check (`cargo xtask changelog-check`; `no-changelog` PR label).
+    - `fuzz.yml` runs each fuzz target for 15 minutes nightly, keeping corpora.
+    - `e2e.yml` runs the OT lab and learn -> generate -> enforce.
+  - `vm-test` verifies images against SHA256SUMS, SHA512SUMS or CHECKSUM files, so Debian and Rocky images work.
 - Hardening (docs/THREAT-MODEL.md, SECURITY.md):
   - **Threat model** (STRIDE) for a local attacker with and without root, malicious policies, a compromised SIEM endpoint, event floods and evasion techniques, each marked prevented, detected or out of scope.
   - **Identity:** the kernel IDENTITY map is only written for processes whose binary was hashed, never from `comm` or path alone. Network events carry the flags `exe_deleted` and `memfd_exe`; new alert `deleted_exe_network`.
@@ -43,6 +56,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Changed
 
+- Tracepoint records whose fields are all shifted by the same amount are accepted, with the shift passed to the eBPF programs. RHEL 9 / Rocky 9 kernels (a longer common header) previously failed at start with `sched_process_exec layout differs`.
+- `nexwarden doctor` warns instead of failing on RHEL 9 kernels (5.14 with backports), which the kernel matrix tests.
+- The systemd unit grants `CAP_SYS_ADMIN`, needed to attach tracepoints when `kernel.perf_event_paranoid` > 2 (Debian's default). The agent drops it at startup on every other host, and right after attaching on Debian. Previously the unit failed to start on Debian 12.
 - Event schema 1.2: `security` event, `exe_deleted`/`memfd_exe` flags, four new alert rules (a minor bump: fields added). Sinks receive `security` events by default.
 - Export sinks read at most 8 MiB of a response body.
 - `AYA_BUILD_SKIP=1` now leaves an empty placeholder eBPF object, so the agent crate compiles without bpf-linker.

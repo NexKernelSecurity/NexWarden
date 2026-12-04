@@ -82,6 +82,32 @@ static MODBUS_SEEN: LruHashMap<[u64; 2], u64> = LruHashMap::with_max_entries(163
 
 // ---------------------------------------------------------------------- tracefs layouts
 // Verified against /sys/kernel/tracing/events/*/format by nexwardend before attaching.
+// The offsets are upstream's. Some kernels (RHEL 9) have a longer common header, so
+// every field of a record moves by the same amount: nexwardend checks that and writes
+// the shift into the record's `*_SHIFT` global before loading.
+
+/// `sched_process_exec` shift.
+#[unsafe(no_mangle)]
+static EXEC_SHIFT: u32 = 0;
+/// `inet_sock_set_state` shift.
+#[unsafe(no_mangle)]
+static ISS_SHIFT: u32 = 0;
+/// `sys_enter_socket` shift.
+#[unsafe(no_mangle)]
+static SOCKET_SHIFT: u32 = 0;
+/// `sys_enter_ptrace` shift.
+#[unsafe(no_mangle)]
+static PTRACE_SHIFT: u32 = 0;
+/// `sys_enter_process_vm_writev` shift.
+#[unsafe(no_mangle)]
+static VM_WRITEV_SHIFT: u32 = 0;
+
+/// A load-time shift global.
+#[inline(always)]
+fn shift(g: &u32) -> usize {
+    // SAFETY: plain read of a load-time constant.
+    unsafe { core::ptr::read_volatile(g) as usize }
+}
 
 const EXEC_FILENAME_LOC: usize = 8; // __data_loc char[] filename
 /// `child_pid` in `sched_process_fork`: 44 up to 6.x, 20 once the comms became
@@ -248,7 +274,8 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     info.flags = 0;
 
     // SAFETY: offset is inside the tracepoint record (layout verified by userspace).
-    let loc: u32 = unsafe { ctx.read_at(EXEC_FILENAME_LOC) }.map_err(|e| e as i64)?;
+    let loc: u32 =
+        unsafe { ctx.read_at(shift(&EXEC_SHIFT) + EXEC_FILENAME_LOC) }.map_err(|e| e as i64)?;
     let off = (loc & 0xffff) as usize;
     // SAFETY: __data_loc offsets point inside the same record; the helper bounds the copy
     // to the destination slice and NUL terminates.
@@ -986,12 +1013,12 @@ fn nw_sock_create(ctx: SockContext) -> i32 {
 #[tracepoint(category = "syscalls", name = "sys_enter_socket")]
 fn nw_socket(ctx: TracePointContext) -> u32 {
     // SAFETY: offsets inside the record (layout verified by userspace).
-    let fam: u64 = unsafe { ctx.read_at(SOCKET_FAMILY) }.unwrap_or(0);
+    let fam: u64 = unsafe { ctx.read_at(shift(&SOCKET_SHIFT) + SOCKET_FAMILY) }.unwrap_or(0);
     if fam != u64::from(family::PACKET) {
         return 0;
     }
     // SAFETY: as above.
-    let protocol: u64 = unsafe { ctx.read_at(SOCKET_PROTOCOL) }.unwrap_or(0);
+    let protocol: u64 = unsafe { ctx.read_at(shift(&SOCKET_SHIFT) + SOCKET_PROTOCOL) }.unwrap_or(0);
     let flow = Flow {
         protocol: 0,
         direction: direction::NONE,
@@ -1027,14 +1054,15 @@ fn nw_inet_state(ctx: TracePointContext) -> u32 {
 }
 
 fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
+    let sh = shift(&ISS_SHIFT);
     // SAFETY (all reads): offsets inside the record (layout verified by userspace).
-    let protocol: u16 = unsafe { ctx.read_at(ISS_PROTOCOL) }.map_err(|e| e as i64)?;
+    let protocol: u16 = unsafe { ctx.read_at(sh + ISS_PROTOCOL) }.map_err(|e| e as i64)?;
     if protocol != IPPROTO_TCP {
         return Ok(());
     }
-    let old: i32 = unsafe { ctx.read_at(ISS_OLDSTATE) }.map_err(|e| e as i64)?;
-    let new: i32 = unsafe { ctx.read_at(ISS_NEWSTATE) }.map_err(|e| e as i64)?;
-    let sport: u16 = unsafe { ctx.read_at(ISS_SPORT) }.map_err(|e| e as i64)?;
+    let old: i32 = unsafe { ctx.read_at(sh + ISS_OLDSTATE) }.map_err(|e| e as i64)?;
+    let new: i32 = unsafe { ctx.read_at(sh + ISS_NEWSTATE) }.map_err(|e| e as i64)?;
+    let sport: u16 = unsafe { ctx.read_at(sh + ISS_SPORT) }.map_err(|e| e as i64)?;
     let key = u32::from(sport);
 
     if new == TCP_LISTEN {
@@ -1048,12 +1076,12 @@ fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
         };
         let _ = LISTENERS.insert(&key, &l, 0);
         // SAFETY (reads): offsets inside the record (layout verified by userspace).
-        let fam: u16 = unsafe { ctx.read_at(ISS_FAMILY) }.map_err(|e| e as i64)?;
+        let fam: u16 = unsafe { ctx.read_at(sh + ISS_FAMILY) }.map_err(|e| e as i64)?;
         let local = if fam == AF_INET {
-            let s: [u8; 4] = unsafe { ctx.read_at(ISS_SADDR) }.map_err(|e| e as i64)?;
+            let s: [u8; 4] = unsafe { ctx.read_at(sh + ISS_SADDR) }.map_err(|e| e as i64)?;
             ipv4_mapped(s)
         } else {
-            unsafe { ctx.read_at(ISS_SADDR_V6) }.map_err(|e| e as i64)?
+            unsafe { ctx.read_at(sh + ISS_SADDR_V6) }.map_err(|e| e as i64)?
         };
         let flow = Flow {
             protocol: proto::TCP,
@@ -1082,15 +1110,15 @@ fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
         return Ok(());
     }
 
-    let dport: u16 = unsafe { ctx.read_at(ISS_DPORT) }.map_err(|e| e as i64)?;
-    let fam: u16 = unsafe { ctx.read_at(ISS_FAMILY) }.map_err(|e| e as i64)?;
+    let dport: u16 = unsafe { ctx.read_at(sh + ISS_DPORT) }.map_err(|e| e as i64)?;
+    let fam: u16 = unsafe { ctx.read_at(sh + ISS_FAMILY) }.map_err(|e| e as i64)?;
     let (local, remote) = if fam == AF_INET {
-        let s: [u8; 4] = unsafe { ctx.read_at(ISS_SADDR) }.map_err(|e| e as i64)?;
-        let d: [u8; 4] = unsafe { ctx.read_at(ISS_DADDR) }.map_err(|e| e as i64)?;
+        let s: [u8; 4] = unsafe { ctx.read_at(sh + ISS_SADDR) }.map_err(|e| e as i64)?;
+        let d: [u8; 4] = unsafe { ctx.read_at(sh + ISS_DADDR) }.map_err(|e| e as i64)?;
         (ipv4_mapped(s), ipv4_mapped(d))
     } else {
-        let s: [u8; 16] = unsafe { ctx.read_at(ISS_SADDR_V6) }.map_err(|e| e as i64)?;
-        let d: [u8; 16] = unsafe { ctx.read_at(ISS_DADDR_V6) }.map_err(|e| e as i64)?;
+        let s: [u8; 16] = unsafe { ctx.read_at(sh + ISS_SADDR_V6) }.map_err(|e| e as i64)?;
+        let d: [u8; 16] = unsafe { ctx.read_at(sh + ISS_DADDR_V6) }.map_err(|e| e as i64)?;
         (s, d)
     };
     // SAFETY: read-only copy out of the map value.
@@ -1192,14 +1220,14 @@ fn report_security(what: u8, op: u8, target: u32) {
 #[tracepoint(category = "syscalls", name = "sys_enter_ptrace")]
 fn nw_ptrace(ctx: TracePointContext) -> u32 {
     // SAFETY: offsets inside the record (layout verified by userspace).
-    let request: u64 = unsafe { ctx.read_at(PTRACE_REQUEST) }.unwrap_or(0);
+    let request: u64 = unsafe { ctx.read_at(shift(&PTRACE_SHIFT) + PTRACE_REQUEST) }.unwrap_or(0);
     let what = match request {
         security::ptrace::ATTACH => security::PTRACE_ATTACH,
         security::ptrace::SEIZE => security::PTRACE_SEIZE,
         _ => return 0,
     };
     // SAFETY: as above.
-    let pid: u64 = unsafe { ctx.read_at(PTRACE_PID) }.unwrap_or(0);
+    let pid: u64 = unsafe { ctx.read_at(shift(&PTRACE_SHIFT) + PTRACE_PID) }.unwrap_or(0);
     report_security(what, 0, pid as u32);
     0
 }
@@ -1208,7 +1236,7 @@ fn nw_ptrace(ctx: TracePointContext) -> u32 {
 #[tracepoint(category = "syscalls", name = "sys_enter_process_vm_writev")]
 fn nw_vm_writev(ctx: TracePointContext) -> u32 {
     // SAFETY: offset inside the record (layout verified by userspace).
-    let pid: u64 = unsafe { ctx.read_at(VM_WRITEV_PID) }.unwrap_or(0);
+    let pid: u64 = unsafe { ctx.read_at(shift(&VM_WRITEV_SHIFT) + VM_WRITEV_PID) }.unwrap_or(0);
     report_security(security::VM_WRITEV, 0, pid as u32);
     0
 }

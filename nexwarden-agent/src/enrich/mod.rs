@@ -2,7 +2,7 @@
 // Copyright 2026 NEXKERNEL
 
 //! Enrich stage: turns a tgid (plus what the kernel captured at exec) into a
-//! [`ProcessRecord`] with executable, SHA-256, args, users, unit, container and
+//! [`ProcessRecord`](crate::enrich::ProcessRecord) with executable, SHA-256, args, users, unit, container and
 //! parent chain. Falls back to the exec-time data, marked `partial`, when
 //! `/proc/<pid>` is already gone (short-lived processes) or cannot be trusted.
 

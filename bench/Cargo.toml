@@ -1,0 +1,17 @@
+[package]
+name = "nexwarden-bench"
+description = "NexWarden performance harness: connect() latency, CPU and memory under load"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

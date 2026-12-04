@@ -1297,6 +1297,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexwarden-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "nexwarden-cli"
 version = "0.1.0"
 dependencies = [
