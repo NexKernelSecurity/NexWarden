@@ -29,7 +29,7 @@ agent, so the agent classifies it from its exec like any other process.
   Three rounds run `none` → audit → enforce interleaved, and the table shows the
   median of the rounds. The overhead is the difference from `none` in the same run.
 - **Load.** 4 threads pace TCP connections at 1,000, 10,000 and 50,000 per second
-  for 10 s per step. The listener has a 4096-entry backlog and 4 accept threads.
+  for 10 s per step, in the same interleaved rounds as the latency runs, and each figure is the median over the rounds. The listener has a 4096-entry backlog and 4 accept threads.
   - *Agent CPU* is the utime + stime of `nexwardend` over the step, as % of one core.
   - *Generator CPU* is the generator process's own CPU. It includes the eBPF
     programs, which run in the connecting thread's context, so the difference from
@@ -46,7 +46,7 @@ agent, so the agent classifies it from its exec like any other process.
   - agent peak RSS.
 
   Each metric also has a noise floor, and a change smaller than the floor never
-  fails the gate: 2 µs for latency, 1 CPU percentage point, 2 MiB of RSS. Shared
+  fails the gate: 2 µs for latency, 2 CPU percentage points, 2 MiB of RSS. Shared
   runners jitter by about that much. Both agents running on one machine in one job
   is what makes a 10% gate workable on shared hardware.
 

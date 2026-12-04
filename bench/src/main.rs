@@ -417,6 +417,30 @@ fn generator(args: &[String]) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+/// One load step's runs merged: every number is the median over the runs.
+fn median_step(runs: &[Value]) -> Value {
+    fn merge(runs: &[&Value]) -> Value {
+        let Some(&first) = runs.first() else {
+            return Value::Null;
+        };
+        match first {
+            Value::Object(m) => Value::Object(
+                m.keys()
+                    .map(|k| {
+                        let vals: Vec<&Value> = runs.iter().map(|r| &r[k.as_str()]).collect();
+                        (k.clone(), merge(&vals))
+                    })
+                    .collect(),
+            ),
+            // Equal everywhere (the rate): keep it as it is.
+            Value::Number(_) if runs.iter().all(|r| *r == first) => first.clone(),
+            Value::Number(_) => json!(median(runs.iter().filter_map(|r| r.as_f64()).collect())),
+            other => other.clone(),
+        }
+    }
+    merge(&runs.iter().collect::<Vec<_>>())
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
@@ -530,14 +554,32 @@ fn run(
             "pipeline_dropped": d("nexwarden_pipeline_dropped_total"),
         }))
     };
-    for &rate in rates {
-        eprintln!("bench: load {rate}/s");
-        load.push(step(None, rate)?);
-        for (name, bin) in agents {
-            for mode in modes.iter().map(String::as_str) {
-                load.push(step(Some((name, bin, mode)), rate)?);
+    // Rounds again, interleaved; each figure is the median over rounds (one load
+    // step on a shared machine is too noisy to compare at 10%).
+    let mut steps: Vec<Vec<Value>> = Vec::new();
+    for round in 1..=rounds {
+        let mut i = 0;
+        for &rate in rates {
+            eprintln!("bench: load {rate}/s, round {round}/{rounds}");
+            let mut add = |v: Value| {
+                if steps.len() <= i {
+                    steps.push(Vec::new());
+                }
+                if let Some(s) = steps.get_mut(i) {
+                    s.push(v);
+                }
+                i += 1;
+            };
+            add(step(None, rate)?);
+            for (name, bin) in agents {
+                for mode in modes.iter().map(String::as_str) {
+                    add(step(Some((name, bin, mode)), rate)?);
+                }
             }
         }
+    }
+    for runs in &steps {
+        load.push(median_step(runs));
     }
     Ok(json!({
         "host": host(),
@@ -631,7 +673,7 @@ fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
         let Some(b) = find(&format!("base/{mode}"), &l["rate"]) else {
             continue;
         };
-        for (field, floor) in [("agent_cpu_pct", 1.0), ("agent_peak_rss_mib", 2.0)] {
+        for (field, floor) in [("agent_cpu_pct", 2.0), ("agent_peak_rss_mib", 2.0)] {
             checks.push((
                 format!("{mode} {}/s {field}", l["rate"]),
                 l[field].as_f64().unwrap_or(f64::NAN),
@@ -660,6 +702,20 @@ fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn load_steps_merge_to_medians() {
+        let runs = [
+            json!({ "config": "head/audit", "rate": 1000, "agent_cpu_pct": 3.0, "generator": { "cpu_pct": 9.0 } }),
+            json!({ "config": "head/audit", "rate": 1000, "agent_cpu_pct": 9.0, "generator": { "cpu_pct": 7.0 } }),
+            json!({ "config": "head/audit", "rate": 1000, "agent_cpu_pct": 4.0, "generator": { "cpu_pct": 8.0 } }),
+        ];
+        let m = median_step(&runs);
+        assert_eq!(m["config"], "head/audit");
+        assert_eq!(m["rate"], 1000);
+        assert_eq!(m["agent_cpu_pct"], 4.0);
+        assert_eq!(m["generator"]["cpu_pct"], 8.0);
+    }
+
     fn results(head_p50: f64, head_cpu: f64) -> Value {
         json!({
             "latency_us": {
@@ -684,8 +740,10 @@ mod tests {
         assert_eq!(compare(&results(17.0, 10.0), 10.0).1, 1);
         // Overhead 4 -> 5 µs: +25% but under the floor (noise).
         assert_eq!(compare(&results(15.0, 10.0), 10.0).1, 0);
-        // CPU 10 -> 12 %: +20% and 2 points.
-        assert_eq!(compare(&results(14.0, 12.0), 10.0).1, 1);
+        // CPU 10 -> 12.5 %: +25% and 2.5 points.
+        assert_eq!(compare(&results(14.0, 12.5), 10.0).1, 1);
+        // CPU 10 -> 11.5 %: +15% but under the 2-point floor (noise).
+        assert_eq!(compare(&results(14.0, 11.5), 10.0).1, 0);
         // CPU 10 -> 10.9 %: under 10%.
         assert_eq!(compare(&results(14.0, 10.9), 10.0).1, 0);
     }

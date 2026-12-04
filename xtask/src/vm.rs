@@ -107,6 +107,10 @@ journalctl -u nexwardend -o cat --no-pager | grep -E 'capabilities reduced|confi
 journalctl -u nexwardend -o cat --no-pager | grep -q 'configuration reloaded' || sd=1
 journalctl -u nexwardend -o cat --no-pager | grep -q 'kernel programs detached' || sd=1
 [ "$(ls /sys/fs/bpf/nexwarden 2>/dev/null | grep -c IDENTITY)" = 0 ] || sd=1
+if [ $sd != 0 ]; then
+  systemctl status nexwardend --no-pager -l 2>&1 | tail -15 | sed 's/^/NWVM| status: /'
+  journalctl -u nexwardend -o cat --no-pager | grep -v '"level":"INFO"' | tail -25 | cut -c1-400 | sed 's/^/NWVM| journal: /'
+fi
 say "systemd smoke: $([ $sd = 0 ] && echo ok || echo FAILED)"
 [ $rc = 0 ] && rc=$sd
 say "RESULT $rc"
