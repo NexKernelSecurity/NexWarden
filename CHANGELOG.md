@@ -56,6 +56,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Changed
 
+- The systemd unit grants `CAP_SYS_ADMIN`, needed to attach tracepoints when `kernel.perf_event_paranoid` > 2 (Debian's default). The agent drops it at startup on every other host, and right after attaching on Debian. Previously the unit failed to start on Debian 12.
 - Event schema 1.2: `security` event, `exe_deleted`/`memfd_exe` flags, four new alert rules (a minor bump: fields added). Sinks receive `security` events by default.
 - Export sinks read at most 8 MiB of a response body.
 - `AYA_BUILD_SKIP=1` now leaves an empty placeholder eBPF object, so the agent crate compiles without bpf-linker.

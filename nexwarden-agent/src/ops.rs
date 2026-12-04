@@ -38,8 +38,17 @@ pub struct Need {
     pub optional: bool,
 }
 
-/// Capabilities needed on kernel `v` (see docs/PRIVILEGES.md).
-pub fn required(v: (u32, u32)) -> Vec<Need> {
+/// `kernel.perf_event_paranoid`; 2 (the upstream default) if unreadable.
+pub fn perf_event_paranoid() -> i32 {
+    std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(2)
+}
+
+/// Capabilities needed on kernel `v` with `kernel.perf_event_paranoid` at
+/// `paranoid` (see docs/PRIVILEGES.md).
+pub fn required(v: (u32, u32), paranoid: i32) -> Vec<Need> {
     let mut n = Vec::new();
     let mut add = |cap, why, at_runtime| {
         n.push(Need {
@@ -60,6 +69,13 @@ pub fn required(v: (u32, u32)) -> Vec<Need> {
             "load tracing programs and attach tracepoints (perf_event_open)",
             false,
         );
+        if paranoid > 2 {
+            add(
+                Capability::CAP_SYS_ADMIN,
+                "attach tracepoints: perf_event_paranoid > 2 (Debian's default 3) restricts perf_event_open to CAP_SYS_ADMIN",
+                false,
+            );
+        }
     } else {
         add(
             Capability::CAP_SYS_ADMIN,
@@ -118,6 +134,19 @@ pub fn check_caps(needs: &[Need]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Drops `cap` now unless `needs` lists it. The unit grants CAP_SYS_ADMIN for
+/// the kernels that need it; everywhere else it is gone before anything runs.
+pub fn drop_unless_needed(needs: &[Need], cap: Capability) -> anyhow::Result<bool> {
+    if needs.iter().any(|n| n.cap == cap) || !caps::has_cap(None, CapSet::Permitted, cap)? {
+        return Ok(false);
+    }
+    // Effective first: it must stay a subset of permitted.
+    for set in [CapSet::Effective, CapSet::Permitted, CapSet::Inheritable] {
+        caps::drop(None, set, cap)?;
+    }
+    Ok(true)
 }
 
 /// Drops every capability not needed at runtime (after the programs are attached).
@@ -335,8 +364,14 @@ mod tests {
 
     #[test]
     fn capability_sets_follow_the_kernel() {
+        let names_p = |v, p| {
+            required(v, p)
+                .iter()
+                .map(|n| n.cap.to_string())
+                .collect::<Vec<_>>()
+        };
         let names = |v| {
-            required(v)
+            required(v, 2)
                 .iter()
                 .map(|n| n.cap.to_string())
                 .collect::<Vec<_>>()
@@ -357,7 +392,15 @@ mod tests {
         assert!(names((5, 10)).contains(&"CAP_SYS_RESOURCE".to_owned()));
         let old = names((5, 4));
         assert!(old.contains(&"CAP_SYS_ADMIN".to_owned()) && !old.contains(&"CAP_BPF".to_owned()));
-        let runtime: Vec<_> = required((6, 6))
+        let debian = names_p((6, 1), 3);
+        assert!(debian.contains(&"CAP_SYS_ADMIN".to_owned()));
+        assert!(
+            !required((6, 1), 3)
+                .iter()
+                .any(|n| n.cap == Capability::CAP_SYS_ADMIN && n.at_runtime),
+            "CAP_SYS_ADMIN for perf must go with the attach-only set"
+        );
+        let runtime: Vec<_> = required((6, 6), 3)
             .into_iter()
             .filter(|n| n.at_runtime)
             .map(|n| n.cap.to_string())

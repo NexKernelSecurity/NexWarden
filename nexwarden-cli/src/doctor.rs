@@ -125,6 +125,19 @@ fn cap_field(status: &str, field: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// [`NEEDED_CAPS`], plus `CAP_SYS_ADMIN` when `kernel.perf_event_paranoid` > 2
+/// (Debian's default): attaching tracepoints then needs it.
+fn needed_caps(root: &Path) -> Vec<(u32, &'static str)> {
+    let mut v = NEEDED_CAPS.to_vec();
+    let paranoid = std::fs::read_to_string(root.join("proc/sys/kernel/perf_event_paranoid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    if paranoid.is_some_and(|p| p > 2) {
+        v.push((21, "CAP_SYS_ADMIN"));
+    }
+    v
+}
+
 fn lacking(mask: u64, caps: &[(u32, &'static str)]) -> Vec<&'static str> {
     caps.iter()
         .filter(|(bit, _)| mask & (1 << bit) == 0)
@@ -136,6 +149,7 @@ fn lacking(mask: u64, caps: &[(u32, &'static str)]) -> Vec<&'static str> {
 /// a restart can get), or, if it is not running, the unit file's bounding set.
 fn agent_capabilities(root: &Path) -> Check {
     let name = "agent_capabilities";
+    let needed = needed_caps(root);
     let proc_dir = root.join("proc");
     let agent = std::fs::read_dir(&proc_dir)
         .into_iter()
@@ -153,7 +167,7 @@ fn agent_capabilities(root: &Path) -> Check {
         let pid = e.file_name().to_string_lossy().into_owned();
         let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
         let eff = lacking(cap_field(&status, "CapEff:"), &RUNTIME_CAPS);
-        let bnd = lacking(cap_field(&status, "CapBnd:"), &NEEDED_CAPS);
+        let bnd = lacking(cap_field(&status, "CapBnd:"), &needed);
         return if !eff.is_empty() {
             check(
                 name,
@@ -206,12 +220,12 @@ fn agent_capabilities(root: &Path) -> Check {
     }
     let missing: Vec<&str> = match &allowed {
         None => Vec::new(), // no restriction
-        Some(a) if a.first().is_some_and(|f| f.starts_with('~')) => NEEDED_CAPS
+        Some(a) if a.first().is_some_and(|f| f.starts_with('~')) => needed
             .iter()
             .map(|(_, n)| *n)
             .filter(|n| a.iter().any(|x| x.trim_start_matches('~') == *n))
             .collect(),
-        Some(a) => NEEDED_CAPS
+        Some(a) => needed
             .iter()
             .map(|(_, n)| *n)
             .filter(|n| !a.iter().any(|x| x == n))
@@ -314,7 +328,7 @@ pub fn run(root: &Path, state_dir: &Path, sys: &dyn Sys) -> Vec<Check> {
         let missing = |caps: &[(u32, &'static str)]| -> Vec<&'static str> {
             caps.iter().filter(|(bit, _)| bnd & (1 << bit) == 0).map(|(_, n)| *n).collect()
         };
-        let (need, opt) = (missing(&NEEDED_CAPS), missing(&OPTIONAL_CAPS));
+        let (need, opt) = (missing(&needed_caps(root)), missing(&OPTIONAL_CAPS));
         if !need.is_empty() {
             check("capabilities", Level::Fail, format!("bounding set lacks {}", need.join(", ")), "run nexwardend as root with packaging/nexwardend.service (CapabilityBoundingSet), or a privileged container")
         } else if !opt.is_empty() {
@@ -537,6 +551,24 @@ pub mod tests {
         let c = agent_capabilities(d.path());
         assert!(
             c.level == Level::Fail && c.detail.contains("runs without CAP_BPF"),
+            "{c:?}"
+        );
+        // Debian: perf_event_paranoid 3 needs CAP_SYS_ADMIN to attach tracepoints.
+        w(
+            "proc/77/status",
+            "CapEff:	0000008000080004
+CapBnd:	000000c000083005
+",
+        );
+        assert_eq!(agent_capabilities(d.path()).level, Level::Ok);
+        w(
+            "proc/sys/kernel/perf_event_paranoid",
+            "3
+",
+        );
+        let c = agent_capabilities(d.path());
+        assert!(
+            c.level == Level::Fail && c.detail.contains("CAP_SYS_ADMIN"),
             "{c:?}"
         );
     }
