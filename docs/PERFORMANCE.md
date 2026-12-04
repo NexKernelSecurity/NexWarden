@@ -114,6 +114,86 @@ namespace (see CLAUDE.md, "Kernel support"). The CI runner measures both modes.
 ### GitHub Actions runner (audit and enforce)
 
 The `bench` job in `ci.yml` measures both modes on every PR and push to `main`.
-The tables are in the job summary and in the `bench` artifact. The runner is a
-4-vCPU `ubuntu-latest` VM, and its exact CPU model is printed in the results.
-Copy a representative run here when the numbers move.
+The tables are in the job summary and in the `bench` artifact, and the results
+start with the runner's CPU model. `ubuntu-latest` is a 2-vCPU, 7.7 GiB Azure VM,
+but its CPU model varies between runs, and so do the absolute numbers. Below are
+two runs of the same agent code, a day apart, that landed on different CPUs.
+Only the head agent's rows are shown; the base rows are `main`'s agent, used by
+the regression gate.
+
+**Common to both runs.**
+- Runner: `ubuntu-latest`, 2 vCPUs, 7.7 GiB RAM, kernel 7.0.0-1020-azure.
+- Build: release build of `nexwarden-agent` 0.1.0 from the `ci-matrix` branch, with the
+  pinned toolchains (`rust-toolchain.toml`, `.cargo/config.toml`). The agent code is
+  the same in both runs (`5c9632f` only changed the bench and the docs).
+- Command: `cargo xtask bench --base origin/main --max-regression 10`, with the
+  defaults: 3 rounds, 20,000 samples, 10 s steps, audit and enforce.
+
+#### Run 1: Intel Xeon Platinum 8573C
+
+[Run 47434836747](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47434836747), commit `a3eb433`, 2026-12-04.
+
+connect() latency (µs):
+
+| Configuration | p50 | p99 | mean | p50 overhead | p99 overhead |
+|---|---|---|---|---|---|
+| none | 23.7 | 42.1 | 21.3 | - | - |
+| audit | 24.8 | 49.2 | 25.7 | +1.1 | +7.1 |
+| enforce | 24.9 | 48.7 | 25.7 | +1.2 | +6.6 |
+
+Load:
+
+| Configuration | Target /s | Achieved /s | Agent CPU % | Generator CPU % | Agent RSS MiB | Events | Ring buffer drops | Pipeline drops |
+|---|---|---|---|---|---|---|---|---|
+| none | 1,000 | 1,000 | - | 3.0 | - | - | - | - |
+| audit | 1,000 | 1,000 | 3.0 | 5.2 | 53.0 | 30,030 | 0 | 0 |
+| enforce | 1,000 | 1,000 | 3.1 | 5.5 | 53.1 | 30,048 | 0 | 0 |
+| none | 10,000 | 10,000 | - | 29.5 | - | - | - | - |
+| audit | 10,000 | 9,999 | 26.6 | 48.3 | 52.9 | 300,031 | 0 | 0 |
+| enforce | 10,000 | 10,000 | 25.6 | 47.4 | 53.0 | 300,051 | 0 | 0 |
+| none | 50,000 | 49,998 | - | 134.4 | - | - | - | - |
+| audit | 50,000 | 48,132 | 40.7 | 155.9 | 53.0 | 1,499,965 | 0 | 0 |
+| enforce | 50,000 | 49,027 | 40.5 | 157.0 | 53.1 | 1,500,012 | 0 | 0 |
+
+#### Run 2: AMD EPYC 7763
+
+[Run 47439373788](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47439373788), commit `5c9632f`, 2026-12-04.
+
+connect() latency (µs):
+
+| Configuration | p50 | p99 | mean | p50 overhead | p99 overhead |
+|---|---|---|---|---|---|
+| none | 38.7 | 71.8 | 40.9 | - | - |
+| audit | 90.2 | 148.7 | 89.2 | +51.5 | +76.9 |
+| enforce | 89.9 | 142.2 | 87.1 | +51.2 | +70.4 |
+
+Load:
+
+| Configuration | Target /s | Achieved /s | Agent CPU % | Generator CPU % | Agent RSS MiB | Events | Ring buffer drops | Pipeline drops |
+|---|---|---|---|---|---|---|---|---|
+| none | 1,000 | 1,000 | - | 8.8 | - | - | - | - |
+| audit | 1,000 | 1,000 | 5.8 | 14.2 | 53.2 | 30,052 | 0 | 0 |
+| enforce | 1,000 | 1,000 | 6.2 | 13.7 | 53.2 | 30,055 | 0 | 0 |
+| none | 10,000 | 9,999 | - | 83.9 | - | - | - | - |
+| audit | 10,000 | 9,999 | 41.3 | 127.0 | 53.2 | 300,048 | 0 | 0 |
+| enforce | 10,000 | 9,999 | 37.8 | 124.7 | 53.2 | 300,048 | 0 | 0 |
+| none | 50,000 | 29,413 | - | 196.2 | - | - | - | - |
+| audit | 50,000 | 17,767 | 32.0 | 163.4 | 53.2 | 1,500,110 | 0 | 0 |
+| enforce | 50,000 | 17,817 | 32.4 | 163.0 | 53.3 | 1,500,112 | 0 | 0 |
+
+**Reading it.**
+- **Hardware dominates the absolute numbers.** The same agent adds about 1 µs at
+  p50 on the Xeon runner and about 51 µs on the EPYC runner. This is why the
+  regression gate never compares against stored numbers: it measures the base and
+  head agents interleaved on the same runner in the same job.
+- **Enforce costs the same as audit.** On both runners the two modes are within
+  noise of each other. Audit mode already evaluates the policy in the same hooks
+  (that is how it reports `would_deny`); enforce only acts on the verdict.
+- **50,000/s exceeds what a 2-vCPU runner can generate on the EPYC CPUs.** The
+  generator makes every connection of a step and simply takes longer when it falls
+  behind, so all 500,000 connections happened (about 1.5 million events), but over
+  about 17 s without the agent and 28 s with it. Achieved rate and agent CPU are
+  averaged over that longer time. On the Xeon runner the step stays close to
+  50,000/s.
+- **No loss, flat memory.** No ring buffer or pipeline drops at any rate on either
+  runner, and the agent's RSS stays at about 53 MiB.
