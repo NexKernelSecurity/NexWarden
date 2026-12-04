@@ -259,6 +259,13 @@ pub fn run(root: &Path, state_dir: &Path, sys: &dyn Sys) -> Vec<Check> {
     let ver: Option<(u32, u32)> = (|| Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)))();
     out.push(match ver {
         Some(v) if v >= (5, 15) => check("kernel", Level::Ok, format!("Linux {release}"), ""),
+        // RHEL 9 and rebuilds: 5.14 with the BPF features of later kernels backported.
+        Some((5, 14)) if release.contains(".el9") => check(
+            "kernel",
+            Level::Warn,
+            format!("Linux {release}: RHEL 9 kernel, below the 5.15 baseline but tested in the kernel matrix"),
+            "see docs/COMPATIBILITY.md (rocky-9) for what passes on it",
+        ),
         Some(_) => check(
             "kernel",
             Level::Fail,
@@ -500,6 +507,33 @@ pub mod tests {
             (Level::Warn, Level::Warn)
         );
         assert!(r.iter().all(|c| c.level == Level::Ok || !c.fix.is_empty()));
+        let kernel = |release: &str| {
+            std::fs::write(good.path().join("proc/sys/kernel/osrelease"), release).unwrap();
+            let r = run(
+                good.path(),
+                Path::new("/var/lib/nexwarden"),
+                &Fake {
+                    euid: 0,
+                    synced: Some(true),
+                    free: Some(5 << 30),
+                },
+            );
+            r.into_iter().find(|c| c.name == "kernel").unwrap().level
+        };
+        assert_eq!(
+            kernel(
+                "5.14.0-741.22.1.el9_9.x86_64
+"
+            ),
+            Level::Warn
+        );
+        assert_eq!(
+            kernel(
+                "5.14.21-150500.55-default
+"
+            ),
+            Level::Fail
+        );
     }
 
     #[test]
