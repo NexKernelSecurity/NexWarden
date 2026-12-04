@@ -16,7 +16,7 @@ use crate::{
     generate::{Options, generate},
     identity::ProcessIdentity,
     load::{Policy, from_str},
-    model::{DefaultAction, Metadata, Permission, Rule, RuleAction, Selector, Target},
+    model::{DefaultAction, Guard, Metadata, Permission, Rule, RuleAction, Selector, Target},
     net::{Cidr, Direction, PortRange, Protocol, addr16},
     observed::{Observed, ObservedFlow, ObservedIdentity, ObservedName},
 };
@@ -130,7 +130,49 @@ fn arb_permission() -> impl Strategy<Value = Permission> {
                 protocol,
                 target,
                 ports,
+                modbus: None,
             }
+        })
+}
+
+/// Zero to two guards on disjoint ports among those the flows use.
+fn arb_guards() -> impl Strategy<Value = (Vec<Guard>, Vec<String>)> {
+    (
+        prop::option::of((1u16..4, any::<bool>(), any::<bool>())),
+        prop::option::of((6u16..9, any::<bool>())),
+    )
+        .prop_map(|(a, b)| {
+            let mut guards = Vec::new();
+            let mut enforced = Vec::new();
+            if let Some((lo, udp, enf)) = a {
+                guards.push(Guard {
+                    name: "g1".into(),
+                    description: None,
+                    tcp: vec![PortRange { lo, hi: lo + 1 }],
+                    udp: if udp {
+                        vec![PortRange { lo, hi: lo }]
+                    } else {
+                        vec![]
+                    },
+                    inspect: None,
+                });
+                if enf {
+                    enforced.push("g1".into());
+                }
+            }
+            if let Some((lo, enf)) = b {
+                guards.push(Guard {
+                    name: "g2".into(),
+                    description: None,
+                    tcp: vec![],
+                    udp: vec![PortRange { lo, hi: lo }],
+                    inspect: None,
+                });
+                if enf {
+                    enforced.push("g2".into());
+                }
+            }
+            (guards, enforced)
         })
 }
 
@@ -147,13 +189,16 @@ fn arb_policy() -> impl Strategy<Value = Policy> {
             DefaultAction::Audit,
             DefaultAction::Deny,
         ]),
+        arb_guards(),
     )
-        .prop_map(|(rules, default_action)| Policy {
+        .prop_map(|(rules, default_action, (guards, enforce_guards))| Policy {
             metadata: Metadata {
                 name: "p".into(),
                 ..Metadata::default()
             },
             default_action,
+            guards,
+            enforce_guards,
             rules: rules
                 .into_iter()
                 .enumerate()
@@ -193,6 +238,8 @@ fn expected(o: Outcome) -> (u8, u16) {
         Outcome::Default(DefaultAction::Allow) => (verdict::ALLOW, flags::UNCOVERED),
         Outcome::Default(DefaultAction::Audit) => (verdict::ALLOW, flags::UNCOVERED | a),
         Outcome::Default(DefaultAction::Deny) => (verdict::DENY, flags::UNCOVERED | f),
+        Outcome::Guard { enforced: true } => (verdict::DENY, flags::OT_GUARD | f),
+        Outcome::Guard { enforced: false } => (verdict::ALLOW, flags::OT_GUARD | a),
     }
 }
 
@@ -534,4 +581,179 @@ fn schema_describes_the_format() {
         assert!(s.contains(needle), "schema lacks {needle}");
     }
     assert!(crate::rule_pack_schema().to_string().contains("RulePack"));
+}
+
+// ------------------------------------------------------------------------ OT guards
+
+const OT_POLICY: &str = "apiVersion: nexwarden/v1
+kind: Policy
+metadata: { name: ot }
+defaultAction: allow
+guards:
+  - { name: modbus-tcp, tcp: [502], inspect: modbus }
+  - { name: bacnet, udp: [47808] }
+enforceGuards: [modbus-tcp]
+rules:
+  - name: hmi
+    selector: { exe: /opt/a }
+    network:
+      - { protocol: tcp, cidr: 10.0.0.0/24, ports: [502] }
+      - { protocol: tcp, cidr: 10.0.0.1/32, ports: [502], modbus: { functions: [6, 16] } }
+  - name: backup
+    selector: { exe: /opt/b }
+    network: [ { cidr: 0.0.0.0/0 } ]
+";
+
+#[test]
+fn guards_only_open_to_rules_that_name_the_port() {
+    let p = from_str(OT_POLICY, "t").unwrap();
+    let ids = identities();
+    let c = compile(&p, &ids, &resolve).unwrap();
+    let flow = |port: u16, protocol: u8, host: &str| Flow {
+        direction: Direction::Outbound,
+        protocol,
+        port,
+        addr: addr16(host.parse().unwrap()),
+    };
+    for (who, f, want) in [
+        // The HMI on its PLC subnet; elsewhere the guard (enforced) decides.
+        (0, flow(502, proto::TCP, "10.0.0.2"), Outcome::Allow),
+        (
+            0,
+            flow(502, proto::TCP, "10.0.1.1"),
+            Outcome::Guard { enforced: true },
+        ),
+        // A broad any-port rule does not open a guarded port; nor does the default.
+        (
+            1,
+            flow(502, proto::TCP, "10.0.0.2"),
+            Outcome::Guard { enforced: true },
+        ),
+        (1, flow(443, proto::TCP, "10.0.0.2"), Outcome::Allow),
+        (
+            2,
+            flow(502, proto::TCP, "10.0.0.2"),
+            Outcome::Guard { enforced: true },
+        ),
+        // BACnet is guarded, but only audited.
+        (
+            2,
+            flow(47808, proto::UDP, "10.0.0.9"),
+            Outcome::Guard { enforced: false },
+        ),
+        (
+            2,
+            flow(47808, proto::TCP, "10.0.0.9"),
+            Outcome::Default(DefaultAction::Allow),
+        ),
+    ] {
+        let (id, ident) = &ids[who];
+        assert_eq!(
+            evaluate(&p, ident, &f, &resolve),
+            want,
+            "{} {f:?}",
+            ident.exe
+        );
+        let d = simulate(&c, *id, &f, mode::ENFORCE);
+        assert_eq!((d.verdict, d.flags), expected(want), "{} {f:?}", ident.exe);
+    }
+}
+
+#[test]
+fn modbus_allow_lists_compile_per_server_prefix() {
+    use crate::{compile::simulate_modbus, eval::modbus_functions};
+    let p = from_str(OT_POLICY, "t").unwrap();
+    let ids = identities();
+    let c = compile(&p, &ids, &resolve).unwrap();
+    assert_eq!(
+        (c.modbus.port, c.modbus.flags),
+        (502, nexwarden_common::modbus::settings::ENFORCE)
+    );
+    let (hmi, ident) = &ids[0];
+    for host in ["10.0.0.1", "10.0.0.2", "10.0.1.1"] {
+        let a = addr16(host.parse().unwrap());
+        assert_eq!(
+            simulate_modbus(&c, *hmi, &a),
+            modbus_functions(&p, ident, &a, &resolve),
+            "{host}"
+        );
+    }
+    let plc1 = simulate_modbus(&c, *hmi, &addr16("10.0.0.1".parse().unwrap())).unwrap();
+    // The /32 adds writes on top of the subnet's default read-only list.
+    assert!(plc1.allows(3) && plc1.allows(6) && plc1.allows(16) && !plc1.allows(5));
+    let plc2 = simulate_modbus(&c, *hmi, &addr16("10.0.0.2".parse().unwrap())).unwrap();
+    assert!(plc2.allows(4) && !plc2.allows(6));
+    // No allow-list for processes no rule names for the port.
+    assert!(simulate_modbus(&c, ids[1].0, &addr16("10.0.0.2".parse().unwrap())).is_none());
+}
+
+#[test]
+fn guard_definitions_are_validated() {
+    let base =
+        "apiVersion: nexwarden/v1\nkind: Policy\nmetadata: { name: t }\ndefaultAction: allow\n";
+    for (text, want) in [
+        ("guards:\n  - { name: a }\n", "needs tcp or udp"),
+        (
+            "guards:\n  - { name: a, tcp: [502, 503], inspect: modbus }\n",
+            "exactly one tcp port",
+        ),
+        (
+            "guards:\n  - { name: a, tcp: [502] }\n  - { name: b, tcp: [\"500-510\"] }\n",
+            "overlaps",
+        ),
+        (
+            "guards:\n  - { name: a, tcp: [502] }\n  - { name: a, tcp: [503] }\n",
+            "used twice",
+        ),
+        (
+            "guards:\n  - { name: a, tcp: [502] }\nenforceGuards: [modbus]\n",
+            "no included pack",
+        ),
+        (
+            "rules:\n  - name: x\n    selector: { exe: /x }\n    network: [ { protocol: udp, cidr: 10.0.0.0/8, ports: [502], modbus: { functions: [3] } } ]\n",
+            "outbound tcp",
+        ),
+        (
+            "rules:\n  - name: x\n    selector: { exe: /x }\n    network: [ { protocol: tcp, cidr: 10.0.0.0/8, ports: [502], modbus: { functions: [0] } } ]\n",
+            "out of range",
+        ),
+    ] {
+        let e = from_str(&format!("{base}{text}"), "t.yaml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(want) && e.starts_with("t.yaml:"),
+            "{text} -> {e}"
+        );
+    }
+}
+
+/// Every shipped OT pack loads, defines one guard, and is audit-only unless the
+/// policy enforces it.
+#[test]
+fn shipped_ot_packs_load() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
+    let packs: Vec<_> = std::fs::read_dir(dir.join("packs/ot"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(packs.len(), 8, "{packs:?}");
+    let d = tempfile::tempdir().unwrap();
+    for pack in &packs {
+        let rel = format!("{}", pack.display());
+        let pol = d.path().join("p.yaml");
+        std::fs::write(&pol, format!("apiVersion: nexwarden/v1\nkind: Policy\nmetadata: {{ name: t }}\ndefaultAction: allow\ninclude: [{rel:?}]\n")).unwrap();
+        let p = crate::load(&pol).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.guards.len(), 1, "{rel}");
+        assert!(p.enforce_guards.is_empty());
+    }
+    // The example policies load too.
+    for f in std::fs::read_dir(dir.join("examples")).unwrap() {
+        let f = f.unwrap().path();
+        crate::load(&f).unwrap_or_else(|e| panic!("{e}"));
+    }
+    // The OT lab's: the HMI may read the PLC and nothing else on Modbus.
+    let lab = crate::load(&dir.join("../examples/ot-lab/policy.yaml")).unwrap();
+    assert_eq!(lab.enforce_guards, ["modbus-tcp"]);
+    assert!(lab.modbus_guard().is_some_and(|(_, enforced)| enforced));
 }

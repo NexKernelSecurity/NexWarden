@@ -26,6 +26,7 @@ Every mutating call is appended to `<state_dir>/audit.log` (one JSON object per 
 | `nexwarden events [--follow] [--process X] [--verdict allow\|deny] [--recent N]` | The newest N decisions from the agent's decision log (default 20), then with `--follow` live connection events as they happen. `--process` matches the process name or executable path. |
 | `nexwarden procs [--since-days N]` | Identities (executable, user, unit or image) with their flow and connection counts, busiest first. |
 | `nexwarden flows --identity X [--since-days N]` | Aggregated flows of an identity: `X` is an identity_id or part of an executable path. |
+| `nexwarden ot assets [--since-days N]` | The passive OT asset inventory: every peer the host talked to over an OT protocol (by guard or well-known port), with the local process, connection/frame count, Modbus unit ids and function codes, first and last seen; most recently seen first (docs/OT-SAFETY.md). |
 | `nexwarden policy generate` | A policy from observed traffic (docs/POLICY.md). |
 | `nexwarden policy validate FILE` | Parses the policy and its includes. |
 | `nexwarden policy lint FILE` | Validates, then reports lint findings. |

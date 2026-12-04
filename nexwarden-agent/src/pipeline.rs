@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexwarden_common::{ConnectEvent, direction, family, flags, hook, verdict};
+use nexwarden_common::{
+    ConnectEvent, ModbusEvent, direction, family, flags, hook, modbus, proto, verdict,
+};
 use nexwarden_policy::identity::AGENT_IDENTITY;
 use serde_json::{Value, json};
 
@@ -33,7 +35,7 @@ use crate::{
     identity::{Classified, Classifier, KernelMaps},
     metrics::Metrics,
     policy::Engine,
-    store::{FlowKey, Store},
+    store::{FlowKey, OtKey, Store},
 };
 
 /// Commit when this many records are buffered (or after `FLUSH_EVERY`).
@@ -387,6 +389,24 @@ impl<M: KernelMaps> Pipeline<M> {
                     v
                 })
             }
+            Event::Modbus(m) => {
+                Metrics::inc(&self.metrics.labeled.events[crate::metrics::SLOT_MODBUS]);
+                let entry = self.procs.get(&m.hdr.tgid).cloned();
+                self.modbus(m, entry.as_deref());
+                let decision = m.verdict == verdict::DENY
+                    || m.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0;
+                (self.wants_output()
+                    || self.has_subscribers()
+                    || self.exporter.wants("modbus", decision))
+                .then(|| {
+                    let v = self.modbus_json(m, entry.as_deref());
+                    let v = self.stamp(v);
+                    if let Some(tx) = &self.live {
+                        let _ = tx.send(Arc::new(v.clone()));
+                    }
+                    v
+                })
+            }
         };
         if let Some(line) = line {
             self.publish(&line);
@@ -483,6 +503,25 @@ impl<M: KernelMaps> Pipeline<M> {
             .filter(|&id| id != 0)
             .or((c.identity_id != 0).then_some(c.identity_id));
         let at_ms = self.clock.unix_ms(c.hdr.ts_ns);
+        if c.direction != direction::NONE && c.family != family::PACKET {
+            let inbound = c.direction == direction::INBOUND;
+            let port = if inbound { c.local_port } else { c.remote_port };
+            let name = self
+                .engine
+                .guard_name(c.protocol, port)
+                .or_else(|| crate::ot::protocol_of(c.protocol, port))
+                .map(str::to_owned);
+            if let Some(name) = name {
+                let key = OtKey {
+                    peer: c.remote_addr,
+                    protocol: c.protocol,
+                    port,
+                    direction: c.direction,
+                    identity: identity.unwrap_or(0),
+                };
+                self.store.add_ot(key, &name, None, at_ms);
+            }
+        }
         match identity.and_then(|id| flow_key(&self.cfg, c, id)) {
             Some(k) => {
                 self.store.add_flow(k, at_ms);
@@ -532,6 +571,78 @@ impl<M: KernelMaps> Pipeline<M> {
             );
             Metrics::inc(&self.metrics.decisions_logged);
         }
+    }
+
+    /// Evaluate + store for an inspected Modbus frame: the asset inventory, deny
+    /// metrics and the decision log.
+    fn modbus(&mut self, m: &ModbusEvent, entry: Option<&Entry>) {
+        let identity = entry
+            .map(|e| e.class.id)
+            .filter(|&id| id != 0)
+            .unwrap_or(m.identity_id);
+        let at_ms = self.clock.unix_ms(m.hdr.ts_ns);
+        let name = self
+            .engine
+            .guard_name(proto::TCP, m.remote_port)
+            .unwrap_or("modbus-tcp")
+            .to_owned();
+        let key = OtKey {
+            peer: m.remote_addr,
+            protocol: proto::TCP,
+            port: m.remote_port,
+            direction: direction::OUTBOUND,
+            identity,
+        };
+        let parsed = m.status == modbus::status::OK;
+        self.store
+            .add_ot(key, &name, parsed.then_some((m.unit, m.function)), at_ms);
+        let would = m.flags & flags::WOULD_DENY != 0;
+        if m.verdict == verdict::DENY || would {
+            Metrics::inc(if m.verdict == verdict::DENY {
+                &self.metrics.denies
+            } else {
+                &self.metrics.would_denies
+            });
+        }
+        if m.verdict == verdict::DENY || m.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0 {
+            let mut rec = self.modbus_json(m, entry);
+            rec["identity_id"] = identity.into();
+            self.store.add_decision(
+                self.clock.unix_ns(m.hdr.ts_ns),
+                rec.to_string().into_bytes(),
+            );
+            Metrics::inc(&self.metrics.decisions_logged);
+        }
+    }
+
+    fn modbus_json(&self, m: &ModbusEvent, e: Option<&Entry>) -> Value {
+        let r = e.map(|e| &e.record);
+        let mut v = json!({
+            "event": "modbus", "time": self.clock.format(m.hdr.ts_ns), "tgid": m.hdr.tgid,
+            "comm": events::comm(&m.comm), "exe": r.and_then(|r| r.exe.as_deref()),
+            "sha256": r.and_then(|r| r.sha256.as_deref()), "uid": m.uid,
+            "user": r.and_then(|r| r.user.as_deref()), "unit": r.and_then(|r| r.unit.as_deref()),
+            "container": r.and_then(|r| r.container.as_ref()), "partial": r.is_none_or(|r| r.partial),
+            "identity_id": m.identity_id, "identity": e.map(|e| &e.class),
+            "direction": "outbound", "protocol": "tcp",
+            "local": events::endpoint(m.local_addr, m.local_port),
+            "remote": events::endpoint(m.remote_addr, m.remote_port),
+            "verdict": if m.verdict == verdict::DENY { "deny" } else { "allow" },
+            "mode": events::mode_name(u32::from(m.mode)), "flags": events::flag_names(m.flags),
+            "modbus_message": events::modbus_message_name(m.message),
+            "modbus_status": events::modbus_status_name(m.status),
+        });
+        if m.status == modbus::status::OK {
+            v["modbus_transaction"] = m.transaction.into();
+            v["modbus_length"] = m.length.into();
+            v["modbus_unit_id"] = m.unit.into();
+            v["modbus_function_code"] = (m.function & 0x7f).into();
+            v["modbus_function"] = events::modbus_function_name(m.function).into();
+            if m.function & 0x80 != 0 {
+                v["modbus_exception"] = m.exception.into();
+            }
+        }
+        v
     }
 
     fn wants_output(&self) -> bool {
@@ -781,6 +892,32 @@ mod tests {
         })
     }
 
+    /// A write-single-coil request to 10.0.0.5:502 the kernel denied.
+    fn modbus_write(tgid: u32) -> Event {
+        Event::Modbus(ModbusEvent {
+            hdr: hdr(kind::MODBUS, tgid),
+            identity_id: 0,
+            cgroup_id: 1,
+            uid: 0,
+            transaction: 7,
+            length: 6,
+            unit: 1,
+            function: 5,
+            verdict: verdict::DENY,
+            mode: nexwarden_common::mode::ENFORCE as u8,
+            status: modbus::status::OK,
+            message: modbus::message::REQUEST,
+            flags: flags::OT_GUARD | flags::WOULD_DENY,
+            local_port: 40000,
+            remote_port: 502,
+            exception: 0,
+            _pad: [0; 3],
+            local_addr: ipv4_mapped([10, 0, 0, 2]),
+            remote_addr: ipv4_mapped([10, 0, 0, 5]),
+            comm: comm("x"),
+        })
+    }
+
     fn exit(tgid: u32) -> Event {
         Event::Exit(ExitEvent {
             hdr: hdr(kind::EXIT, tgid),
@@ -908,6 +1045,7 @@ mod tests {
                 crate::config::EventFilter::Exit,
                 crate::config::EventFilter::Connect,
                 crate::config::EventFilter::Alert,
+                crate::config::EventFilter::Modbus,
             ],
             flush_ms: 1,
             ..Default::default()
@@ -924,7 +1062,18 @@ mod tests {
         p.handle(&connect(77, [203, 0, 113, 7], 4444, flags::WOULD_DENY));
         p.handle(&exec(66, 1, "/tmp/x"));
         p.handle(&connect(66, [10, 0, 0, 5], 502, 0));
+        p.handle(&modbus_write(66));
         p.handle(&exit(66));
+        p.maintain(true);
+        // The connect and the inspected write count towards one Modbus asset.
+        let assets = p.store.reader().ot_assets(0).unwrap();
+        assert_eq!(assets.len(), 1, "{assets:?}");
+        let a = &assets[0];
+        assert_eq!((a.asset.name.as_str(), a.asset.count), ("modbus-tcp", 2));
+        assert_eq!(
+            (a.asset.units.len(), a.asset.functions.first()),
+            (1, Some(&5))
+        );
         drop(p);
         tasks.join(std::time::Duration::from_secs(5)).await;
 
@@ -942,6 +1091,11 @@ mod tests {
         let ids: std::collections::HashSet<&str> =
             events.iter().filter_map(|e| e["id"].as_str()).collect();
         assert_eq!(ids.len(), events.len(), "ids are unique");
+        let m = events.iter().find(|e| e["event"] == "modbus").unwrap();
+        assert_eq!(
+            (&m["modbus_function"], &m["modbus_unit_id"], &m["verdict"]),
+            (&json!("write_single_coil"), &json!(1), &json!("deny"))
+        );
         assert!(
             events
                 .iter()

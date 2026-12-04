@@ -50,7 +50,7 @@ restart). Settings every sink takes, with their defaults:
 ```toml
 [[sink.file]]
 name = "file"                   # unique per agent; spool directory and metrics label (default: the type)
-events = ["alert", "decision"]  # exec, exit, connect, decision, alert
+events = ["alert", "decision"]  # exec, exit, connect, decision, alert, modbus
 redact = []                     # args, user, uid, host
 queue = 10000
 batch = 500
@@ -200,7 +200,7 @@ Each batch is POSTed as a JSON array with:
 |---|---|
 | `X-NexWarden-Timestamp` | Unix seconds when the batch was signed |
 | `X-NexWarden-Signature` | `v1=` + hex HMAC-SHA256(secret, `<timestamp>` + `.` + raw body) |
-| `X-NexWarden-Schema` | `native/1.0`, `ecs/1.0` or `ocsf/1.0` |
+| `X-NexWarden-Schema` | `native/1.1`, `ecs/1.1` or `ocsf/1.1` |
 
 A receiver must recompute the HMAC over the raw body bytes, compare in constant
 time, and reject timestamps older than a few minutes (replay). In Python:

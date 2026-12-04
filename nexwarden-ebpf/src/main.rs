@@ -17,21 +17,25 @@
 #![no_std]
 #![no_main]
 
+use core::ffi::c_void;
+
 use aya_ebpf::{
     EbpfContext as _,
     bindings::{BPF_F_NO_PREALLOC, bpf_sock, bpf_sock_addr},
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
-        bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel_str_bytes,
+        bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns,
+        bpf_probe_read_kernel_str_bytes, bpf_skb_load_bytes,
     },
-    macros::{cgroup_sock, cgroup_sock_addr, map, tracepoint},
+    macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, map, tracepoint},
     maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
-    programs::{SockAddrContext, SockContext, TracePointContext},
+    programs::{SkBuffContext, SockAddrContext, SockContext, TracePointContext},
 };
 use nexwarden_common::{
     COMM_LEN, Config, ConnectEvent, DEFAULT_RINGBUF_BYTES, Decision, EventHeader, ExecEvent,
-    ExitEvent, Flow, ListenerInfo, PATH_LEN, PolicyKey, ProcessInfo, decide, direction, family,
-    flags, hook, ipv4_mapped, kind, proto, verdict,
+    ExitEvent, Flow, ListenerInfo, MODBUS_FULL_BITS, ModbusAllow, ModbusEvent, ModbusFlow,
+    ModbusKey, ModbusSettings, PATH_LEN, PolicyKey, ProcessInfo, decide, direction, family, flags,
+    hook, ipv4_mapped, kind, modbus, proto, verdict,
 };
 
 // ---------------------------------------------------------------------------------- maps
@@ -58,13 +62,31 @@ static LISTENERS: LruHashMap<u32, ListenerInfo> = LruHashMap::with_max_entries(1
 /// Per-CPU scratch for building a ProcessInfo (304 bytes is too much for the stack).
 #[map]
 static SCRATCH: PerCpuArray<ProcessInfo> = PerCpuArray::with_max_entries(1, 0);
+// Modbus/TCP inspection. Settings and allow-lists are banked like POLICY and
+// switch with the same policy_gen flip.
+#[map]
+static MODBUS_SETTINGS: Array<ModbusSettings> = Array::with_max_entries(2, 0);
+#[map]
+static MODBUS_0: LpmTrie<ModbusKey, ModbusAllow> =
+    LpmTrie::with_max_entries(16384, BPF_F_NO_PREALLOC);
+#[map]
+static MODBUS_1: LpmTrie<ModbusKey, ModbusAllow> =
+    LpmTrie::with_max_entries(16384, BPF_F_NO_PREALLOC);
+/// Inspected connections by socket cookie (recorded at connect time).
+#[map]
+static MODBUS_FLOWS: LruHashMap<u64, ModbusFlow> = LruHashMap::with_max_entries(16384, 0);
+/// Last report of (cookie, frame kind): keeps repeated polls from flooding events.
+#[map]
+static MODBUS_SEEN: LruHashMap<[u64; 2], u64> = LruHashMap::with_max_entries(16384, 0);
 
 // ---------------------------------------------------------------------- tracefs layouts
 // Verified against /sys/kernel/tracing/events/*/format by nexwardend before attaching.
 
 const EXEC_FILENAME_LOC: usize = 8; // __data_loc char[] filename
-const FORK_CHILD_COMM: usize = 28;
-const FORK_CHILD_PID: usize = 44;
+/// `child_pid` in `sched_process_fork`: 44 up to 6.x, 20 once the comms became
+/// `__data_loc` strings. nexwardend writes the running kernel's offset before loading.
+#[unsafe(no_mangle)]
+static FORK_CHILD_PID: u32 = 44;
 const ISS_OLDSTATE: usize = 16;
 const ISS_NEWSTATE: usize = 20;
 const ISS_SPORT: usize = 24;
@@ -268,8 +290,10 @@ fn nw_fork(ctx: TracePointContext) -> u32 {
 
 fn try_fork(ctx: &TracePointContext) -> Result<(), i64> {
     let parent = current_tgid();
-    // SAFETY: offset inside the record (layout verified by userspace).
-    let child = unsafe { ctx.read_at::<i32>(FORK_CHILD_PID) }.map_err(|e| e as i64)? as u32;
+    // SAFETY: plain read of a load-time constant.
+    let off = unsafe { core::ptr::read_volatile(&FORK_CHILD_PID) } as usize;
+    // SAFETY: offset inside the record (located in the format file by userspace).
+    let child = unsafe { ctx.read_at::<i32>(off) }.map_err(|e| e as i64)? as u32;
     if child == parent {
         return Ok(());
     }
@@ -285,8 +309,8 @@ fn try_fork(ctx: &TracePointContext) -> Result<(), i64> {
         info.gid = (ugid >> 32) as u32;
         // SAFETY: helper with no preconditions.
         info.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
-        // SAFETY: offset inside the record.
-        info.comm = unsafe { ctx.read_at(FORK_CHILD_COMM) }.unwrap_or([0; COMM_LEN]);
+        // The child starts with the parent's comm.
+        info.comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
         info.filename[0] = 0;
         info.flags = 0;
     }
@@ -398,14 +422,18 @@ fn nw_connect4(ctx: SockAddrContext) -> i32 {
     // SAFETY: context pointer provided by the kernel for this program type.
     let sa = unsafe { &*ctx.sock_addr };
     let addr = ipv4_mapped(sa.user_ip4.to_ne_bytes());
-    on_sock_addr(
+    let ret = on_sock_addr(
         hook::CONNECT4,
         family::INET,
         sa.protocol as u8,
         user_port(sa),
         addr,
         sk_local(sa, false),
-    )
+    );
+    if ret == 1 {
+        track_modbus(&ctx, sa.protocol as u8, user_port(sa));
+    }
+    ret
 }
 
 /// Outbound IPv6 connect() (including IPv4-mapped destinations).
@@ -414,14 +442,380 @@ fn nw_connect6(ctx: SockAddrContext) -> i32 {
     // SAFETY: context pointer provided by the kernel for this program type.
     let sa = unsafe { &*ctx.sock_addr };
     let addr = ip6(sa.user_ip6);
-    on_sock_addr(
+    let ret = on_sock_addr(
         hook::CONNECT6,
         family::INET6,
         sa.protocol as u8,
         user_port(sa),
         addr,
         sk_local(sa, true),
-    )
+    );
+    if ret == 1 {
+        track_modbus(&ctx, sa.protocol as u8, user_port(sa));
+    }
+    ret
+}
+
+// ------------------------------------------------------------------ Modbus/TCP
+
+#[inline(always)]
+fn modbus_settings(generation: u32) -> ModbusSettings {
+    MODBUS_SETTINGS
+        .get(generation % 2)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// A permitted TCP connect() to the inspected port: remember who owns the socket,
+/// so the cgroup_skb programs can attribute its segments.
+#[inline(always)]
+fn track_modbus(ctx: &SockAddrContext, protocol: u8, port: u16) {
+    let cfg = config();
+    let s = modbus_settings(cfg.policy_gen);
+    if s.port == 0 || port != s.port || protocol != proto::TCP {
+        return;
+    }
+    let tgid = current_tgid();
+    let f = ModbusFlow {
+        identity: identity_of(tgid).unwrap_or(0),
+        // SAFETY: helper with no preconditions.
+        cgroup_id: unsafe { bpf_get_current_cgroup_id() },
+        tgid,
+        uid: bpf_get_current_uid_gid() as u32,
+        next_seq: 0,
+        state: 0,
+        comm: current_comm(),
+    };
+    // SAFETY: the context is a valid bpf_sock_addr for this program type.
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    let _ = MODBUS_FLOWS.insert(&cookie, &f, 0);
+}
+
+/// Ports and payload position of a TCP segment (skb data starts at the IP header
+/// in cgroup_skb programs). Addresses stay in the packet: they are copied straight
+/// to where they are needed ([`load_addr`]), keeping the stack small.
+struct Segment {
+    v6: bool,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    payload_off: u32,
+    payload_len: u32,
+}
+
+/// Network-order integer at `off`.
+#[inline(always)]
+fn load_be<T: Copy>(ctx: &SkBuffContext, off: u32) -> Option<T> {
+    ctx.load::<T>(off as usize).ok()
+}
+
+#[inline(always)]
+fn parse_tcp(ctx: &SkBuffContext) -> Option<Segment> {
+    let first: u8 = load_be(ctx, 0)?;
+    let (v6, l3) = match first >> 4 {
+        4 => {
+            let protocol: u8 = load_be(ctx, 9)?;
+            let frag = u16::from_be(load_be(ctx, 6)?);
+            if protocol != proto::TCP || frag & 0x3fff != 0 {
+                return None; // not TCP, or a fragment
+            }
+            (false, u32::from(first & 0x0f) * 4)
+        }
+        6 => {
+            let next: u8 = load_be(ctx, 6)?;
+            if next != proto::TCP {
+                return None; // extension headers are not followed
+            }
+            (true, 40)
+        }
+        _ => return None,
+    };
+    if !(20..=60).contains(&l3) {
+        return None;
+    }
+    let sport = u16::from_be(load_be(ctx, l3)?);
+    let dport = u16::from_be(load_be(ctx, l3 + 2)?);
+    let seq = u32::from_be(load_be(ctx, l3 + 4)?);
+    let doff_byte: u8 = load_be(ctx, l3 + 12)?;
+    let doff = u32::from(doff_byte >> 4) * 4;
+    let payload_off = l3 + doff;
+    let len = ctx.len();
+    if doff < 20 || payload_off > len {
+        return None;
+    }
+    Some(Segment {
+        v6,
+        sport,
+        dport,
+        seq,
+        payload_off,
+        payload_len: len - payload_off,
+    })
+}
+
+/// Copies the segment's source (or, with `dst`, destination) address into `out`
+/// (IPv4 as IPv4-mapped) without going through the stack. False if the packet is
+/// too short.
+///
+/// # Safety
+/// `skb` is the program's context and `out` points to 16 writable bytes.
+#[inline(always)]
+unsafe fn load_addr(skb: *mut c_void, v6: bool, dst: bool, out: *mut [u8; 16]) -> bool {
+    // SAFETY: `out` is valid for 16 bytes (caller); constant sizes for the helper.
+    unsafe {
+        if v6 {
+            let off = if dst { 24 } else { 8 };
+            return bpf_skb_load_bytes(skb, off, out.cast(), 16) == 0;
+        }
+        (*out) = [0; 16];
+        (*out)[10] = 0xff;
+        (*out)[11] = 0xff;
+        let off = if dst { 16 } else { 12 };
+        bpf_skb_load_bytes(skb, off, out.cast::<u8>().add(12).cast(), 4) == 0
+    }
+}
+
+/// What one ModbusEvent reports besides the connection.
+#[derive(Clone, Copy)]
+struct Report {
+    frame: modbus::Frame,
+    /// status | message << 8 | exception << 16
+    kind: u32,
+    decision: Decision,
+    mode: u8,
+    egress: bool,
+}
+
+/// Emits a ModbusEvent unless the same (connection, unit, function, verdict,
+/// status) was reported recently: 60 s for allowed frames, 1 s for violations.
+/// Written field by field into the ring buffer (the stack is small).
+#[inline(never)]
+fn report_modbus(skb: *mut c_void, cookie: u64, f: *const ModbusFlow, seg: &Segment, r: &Report) {
+    // SAFETY: helper with no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    let key = [
+        cookie,
+        u64::from(r.frame.unit)
+            | (u64::from(r.frame.function) << 8)
+            | (u64::from(r.decision.verdict) << 16)
+            | (u64::from(r.kind) << 24)
+            | (u64::from(r.decision.flags) << 48),
+    ];
+    let every: u64 = if r.decision.flags & flags::OT_GUARD != 0 {
+        1_000_000_000
+    } else {
+        60_000_000_000
+    };
+    // SAFETY: read-only copy out of the map value.
+    if let Some(last) = unsafe { MODBUS_SEEN.get(&key) }
+        && now.wrapping_sub(*last) < every
+    {
+        return;
+    }
+    let _ = MODBUS_SEEN.insert(&key, &now, 0);
+    let Some(mut entry) = EVENTS.reserve::<ModbusEvent>(0) else {
+        count_drop();
+        return;
+    };
+    let p = entry.as_mut_ptr();
+    // SAFETY: `p` is a reserved, exclusively owned ring buffer slot of ModbusEvent
+    // size; `f` points to a live map value of the right type.
+    unsafe {
+        (*p).hdr = EventHeader {
+            kind: kind::MODBUS,
+            tgid: (*f).tgid,
+            ts_ns: now,
+        };
+        (*p).identity_id = (*f).identity;
+        (*p).cgroup_id = (*f).cgroup_id;
+        (*p).uid = (*f).uid;
+        (*p).transaction = r.frame.transaction;
+        (*p).length = r.frame.length;
+        (*p).unit = r.frame.unit;
+        (*p).function = r.frame.function;
+        (*p).verdict = r.decision.verdict;
+        (*p).mode = r.mode;
+        (*p).status = r.kind as u8;
+        (*p).message = (r.kind >> 8) as u8;
+        (*p).flags = r.decision.flags;
+        (*p).exception = (r.kind >> 16) as u8;
+        (*p)._pad = [0; 3];
+        let (local, remote) = if r.egress {
+            (seg.sport, seg.dport)
+        } else {
+            (seg.dport, seg.sport)
+        };
+        (*p).local_port = local;
+        (*p).remote_port = remote;
+        // Local is the source on egress, the destination on ingress. A packet too
+        // short for its addresses was rejected by parse_tcp, so these succeed.
+        load_addr(skb, seg.v6, !r.egress, &raw mut (*p).local_addr);
+        load_addr(skb, seg.v6, r.egress, &raw mut (*p).remote_addr);
+        (*p).comm = (*f).comm;
+    }
+    entry.submit(0);
+}
+
+/// Requests from local Modbus clients: every frame's function code is checked
+/// against the client identity's allow-list for the server. 1 passes the
+/// segment, 0 drops it (enforced guard in enforce mode only). Anything this
+/// program cannot parse at the IP/TCP level passes.
+#[cgroup_skb(egress)]
+fn nw_modbus_out(ctx: SkBuffContext) -> i32 {
+    try_modbus_out(&ctx)
+}
+
+#[inline(always)]
+fn try_modbus_out(ctx: &SkBuffContext) -> i32 {
+    let cfg = config();
+    let s = modbus_settings(cfg.policy_gen);
+    if s.port == 0 {
+        return 1;
+    }
+    // SAFETY: the context is a valid __sk_buff for this program type.
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    let Some(fp) = MODBUS_FLOWS.get_ptr_mut(&cookie) else {
+        return 1;
+    };
+    // SAFETY: valid map value pointer; a socket's segments are not sent concurrently
+    // (the socket lock is held on transmit), so the entry has one writer.
+    let fl = unsafe { &mut *fp };
+    if fl.state & modbus::flow::LOST != 0 {
+        return 1;
+    }
+    let Some(seg) = parse_tcp(ctx) else { return 1 };
+    if seg.dport != s.port || seg.payload_len == 0 {
+        return 1;
+    }
+    if fl.identity == 0 {
+        fl.identity = identity_of(fl.tgid).unwrap_or(0);
+    }
+    if fl.state & modbus::flow::SYNCED == 0 {
+        fl.next_seq = seg.seq;
+        fl.state |= modbus::flow::SYNCED;
+    }
+    let skb = ctx.as_ptr();
+    let mut key = Key::new(MODBUS_FULL_BITS, ModbusKey::new(fl.identity, [0; 16]));
+    // SAFETY: `skb` is this program's context; the key's address is 16 bytes.
+    if !unsafe { load_addr(skb, seg.v6, true, &raw mut key.data.addr) } {
+        return 1;
+    }
+    // A reference into the map: the value is not copied onto the small stack.
+    let allow: Option<&ModbusAllow> = if cfg.policy_gen % 2 == 0 {
+        MODBUS_0.get(&key)
+    } else {
+        MODBUS_1.get(&key)
+    };
+    let known = fl.identity != 0;
+    let mut r = Report {
+        frame: modbus::Frame {
+            transaction: 0,
+            length: 0,
+            unit: 0,
+            function: 0,
+        },
+        kind: u32::from(modbus::status::OK) | (u32::from(modbus::message::REQUEST) << 8),
+        decision: Decision {
+            verdict: verdict::ALLOW,
+            flags: 0,
+        },
+        mode: cfg.mode as u8,
+        egress: true,
+    };
+    let walk = match modbus::first_frame(seg.seq, fl.next_seq) {
+        Some(first) => modbus::walk(
+            seg.payload_len,
+            first,
+            |off, b| match ctx.load::<[u8; modbus::HEADER_LEN]>((seg.payload_off + off) as usize) {
+                Ok(v) => {
+                    *b = v;
+                    true
+                }
+                Err(_) => false,
+            },
+            |f, _| {
+                r.frame = *f;
+                r.decision = modbus::decide(&cfg, &s, known, allow, Some(f.function));
+                report_modbus(skb, cookie, fp, &seg, &r);
+                r.decision.verdict != verdict::DENY
+            },
+        ),
+        None => modbus::Walk {
+            end: modbus::End::Uninspected,
+            next: 0,
+        },
+    };
+    let status = match walk.end {
+        modbus::End::Clean => {
+            fl.next_seq = seg.seq.wrapping_add(walk.next);
+            return 1;
+        }
+        modbus::End::Denied => return 0,
+        modbus::End::Malformed => modbus::status::MALFORMED,
+        modbus::End::Uninspected => modbus::status::UNINSPECTED,
+    };
+    // Something could not be inspected: never on an allow-list.
+    let decision = modbus::decide(&cfg, &s, known, allow, None);
+    r.frame = modbus::Frame {
+        transaction: 0,
+        length: 0,
+        unit: 0,
+        function: 0,
+    };
+    r.kind = u32::from(status) | (u32::from(modbus::message::REQUEST) << 8);
+    r.decision = decision;
+    report_modbus(skb, cookie, fp, &seg, &r);
+    if decision.verdict == verdict::DENY {
+        return 0;
+    }
+    // Audit: stop inspecting this connection rather than misreading it.
+    fl.state |= modbus::flow::LOST;
+    1
+}
+
+/// Responses to inspected clients: reports exception responses (first frame of
+/// each segment). Observe-only.
+#[cgroup_skb(ingress)]
+fn nw_modbus_in(ctx: SkBuffContext) -> i32 {
+    let cfg = config();
+    let s = modbus_settings(cfg.policy_gen);
+    if s.port == 0 {
+        return 1;
+    }
+    // SAFETY: the context is a valid __sk_buff for this program type.
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    let Some(fp) = MODBUS_FLOWS.get_ptr(&cookie) else {
+        return 1;
+    };
+    let Some(seg) = parse_tcp(&ctx) else { return 1 };
+    let skb = ctx.as_ptr();
+    if seg.sport != s.port || seg.payload_len < 9 {
+        return 1;
+    }
+    let Ok(b) = ctx.load::<[u8; 9]>(seg.payload_off as usize) else {
+        return 1;
+    };
+    let h = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    let Some(frame) = modbus::parse(&h) else {
+        return 1;
+    };
+    if frame.function & 0x80 == 0 {
+        return 1;
+    }
+    let r = Report {
+        frame,
+        kind: u32::from(modbus::status::OK)
+            | (u32::from(modbus::message::RESPONSE) << 8)
+            | (u32::from(b[8]) << 16),
+        decision: Decision {
+            verdict: verdict::ALLOW,
+            flags: flags::OBSERVE_ONLY,
+        },
+        mode: cfg.mode as u8,
+        egress: false,
+    };
+    report_modbus(skb, cookie, fp, &seg, &r);
+    1
 }
 
 /// Unconnected UDP sendmsg() over IPv4.

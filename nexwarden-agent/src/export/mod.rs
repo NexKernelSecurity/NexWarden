@@ -52,10 +52,13 @@ pub enum EventFilter {
     Exit,
     /// Every network event (connect, sendmsg, accept, listen, socket creation...).
     Connect,
-    /// Network events that were denied, or would be in enforce mode.
+    /// Network events and Modbus requests that were denied, would be in enforce
+    /// mode, or broke an audit-only OT guard.
     Decision,
     /// Detections (docs/EVENTS.md#alerts).
     Alert,
+    /// Every inspected Modbus/TCP frame (docs/EVENTS.md#modbus).
+    Modbus,
 }
 
 impl EventFilter {
@@ -64,8 +67,9 @@ impl EventFilter {
             Self::Exec => kind == "exec",
             Self::Exit => kind == "exit",
             Self::Connect => kind == "connect",
-            Self::Decision => kind == "connect" && decision,
+            Self::Decision => matches!(kind, "connect" | "modbus") && decision,
             Self::Alert => kind == "alert",
+            Self::Modbus => kind == "modbus",
         }
     }
 }
@@ -154,7 +158,7 @@ impl Exporter {
     /// Queues `v` for every sink that wants it. Never waits: a full queue drops.
     pub fn publish(&self, v: &Value) {
         let kind = schema::kind(v);
-        let decision = kind == "connect" && schema::is_decision(v);
+        let decision = schema::is_decision(v);
         for s in &self.sinks {
             if !s.events.iter().any(|f| f.matches(kind, decision)) {
                 continue;

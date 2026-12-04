@@ -84,13 +84,16 @@ metrics! {
     alerts_raised,
 }
 
-/// Event types counted in `nexwarden_events_total`: exec, exit, then one per hook.
-pub const EVENT_TYPES: usize = 13;
+/// Event types counted in `nexwarden_events_total`: exec, exit, one per hook,
+/// modbus, unknown.
+pub const EVENT_TYPES: usize = 14;
 
 /// Slot of an exec event.
 pub const SLOT_EXEC: usize = 0;
 /// Slot of an exit event.
 pub const SLOT_EXIT: usize = 1;
+/// Slot of an inspected Modbus frame.
+pub const SLOT_MODBUS: usize = EVENT_TYPES - 2;
 
 /// Slot of a network event from `hook`.
 pub fn hook_slot(hook: u8) -> usize {
@@ -106,7 +109,8 @@ pub fn slot_name(slot: usize) -> &'static str {
     match slot {
         SLOT_EXEC => "exec",
         SLOT_EXIT => "exit",
-        s if s < EVENT_TYPES - 1 => crate::events::hook_name((s - 1) as u8),
+        SLOT_MODBUS => "modbus",
+        s if s < SLOT_MODBUS => crate::events::hook_name((s - 1) as u8),
         _ => "unknown",
     }
 }

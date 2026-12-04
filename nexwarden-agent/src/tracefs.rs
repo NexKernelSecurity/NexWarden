@@ -14,11 +14,8 @@ pub type Field = (&'static str, usize, usize);
 /// Tracepoints whose fields the eBPF programs read, with the expected layout.
 pub const EXPECTED: &[(&str, &str, &[Field])] = &[
     ("sched", "sched_process_exec", &[("filename", 8, 4)]),
-    (
-        "sched",
-        "sched_process_fork",
-        &[("child_comm", 28, 16), ("child_pid", 44, 4)],
-    ),
+    // child_pid moved in newer kernels: found at load time with `locate`.
+    ("sched", "sched_process_fork", &[]),
     ("sched", "sched_process_exit", &[]),
     (
         "sock",
@@ -79,6 +76,29 @@ fn check(format: &str, fields: &[Field]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Offset of `field` (which must be `size` bytes) in a tracepoint record, for the
+/// few fields whose offset differs between kernels and is passed to the program.
+pub fn locate(
+    root: &Path,
+    category: &str,
+    name: &str,
+    field: &str,
+    size: usize,
+) -> anyhow::Result<u32> {
+    let path = root.join("events").join(category).join(name).join("format");
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    find(&text, field, size).with_context(|| format!("{category}/{name}"))
+}
+
+fn find(format: &str, field: &str, size: usize) -> anyhow::Result<u32> {
+    match parse(format).find(|(n, _, _)| *n == field) {
+        Some((_, o, s)) if s == size => Ok(u32::try_from(o)?),
+        Some((_, _, s)) => bail!("field {field}: size {s}, expected {size}"),
+        None => bail!("field {field} missing"),
+    }
+}
+
 /// Yields (name, offset, size) for each `field:` line of a tracefs format file.
 fn parse(format: &str) -> impl Iterator<Item = (&str, usize, usize)> {
     format.lines().filter_map(|line| {
@@ -128,6 +148,18 @@ format:
         check(ISS, expected("inet_sock_set_state")).unwrap();
         let exec = "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;";
         check(exec, expected("sched_process_exec")).unwrap();
+    }
+
+    #[test]
+    fn locates_fork_child_pid_in_both_layouts() {
+        let old = "	field:char child_comm[16];	offset:28;	size:16;	signed:0;
+	field:pid_t child_pid;	offset:44;	size:4;	signed:1;";
+        let new = "	field:__data_loc char[] child_comm;	offset:16;	size:4;	signed:0;
+	field:pid_t child_pid;	offset:20;	size:4;	signed:1;";
+        assert_eq!(find(old, "child_pid", 4).unwrap(), 44);
+        assert_eq!(find(new, "child_pid", 4).unwrap(), 20);
+        assert!(find(new, "child_pid", 8).is_err());
+        assert!(find(new, "parent_pid", 4).is_err());
     }
 
     #[test]

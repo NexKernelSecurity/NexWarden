@@ -3,11 +3,11 @@
 NexWarden emits one JSON object per event: on stdout (`[sink] stdout_events`), on
 the API (`nexwarden events`) and to every configured export sink
 ([EXPORT.md](EXPORT.md)). This page documents the **native schema**, version
-`1.0`, and how sinks render it as ECS, OCSF and CEF.
+`1.1`, and how sinks render it as ECS, OCSF and CEF.
 
 ## Versioning
 
-Every exported event carries `schema_version` (`"1.0"`).
+Every exported event carries `schema_version` (`"1.1"`; `1.1` added the `modbus` event and the `ot_guard` flag).
 
 - **Minor** bump (`1.1`): fields added. Consumers must ignore unknown fields.
 - **Major** bump (`2.0`): a field renamed, removed or changing type, announced in
@@ -24,10 +24,11 @@ versions are inside each rendered event (`ecs.version`, `metadata.version`).
 | `exec` | A process executed a binary (enriched: hash, args, user, unit, container, ancestors). |
 | `exit` | A process exited. |
 | `connect` | A network event at a kernel hook: connect, accept, send/receive on an unconnected socket, socket creation, listen. |
+| `modbus` | A Modbus/TCP request (or exception response) the kernel inspector parsed on a connection to the inspected port of an OT guard ([OT-SAFETY.md](OT-SAFETY.md)). |
 | `alert` | A built-in detection fired. Carries the triggering event's fields plus the rule's. |
 
-By default sinks receive `alert` and decision events (a `connect` that was denied,
-or would be in enforce mode); see `events` in [EXPORT.md](EXPORT.md).
+By default sinks receive `alert` and decision events (a `connect` or `modbus`
+that was denied, would be in enforce mode, or broke an audit-only OT guard); see `events` in [EXPORT.md](EXPORT.md).
 
 ## Fields
 
@@ -35,15 +36,15 @@ Common to every exported event:
 
 | Field | Type | Description |
 |---|---|---|
-| `event` | string | `exec`, `exit`, `connect` or `alert`. |
-| `schema_version` | string | `"1.0"`. |
+| `event` | string | `exec`, `exit`, `connect`, `modbus` or `alert`. |
+| `schema_version` | string | `"1.1"`. |
 | `id` | string | Unique event id: `<agent run id, 16 hex>-<sequence>`. Stable across retries, so sinks deduplicate on it. |
 | `time` | string | RFC 3339 UTC time from the kernel's monotonic clock, microseconds. |
 | `host` | string | Host name (the host's when the agent runs in a container). |
 | `tgid` | integer | Process id in the host PID namespace. |
 | `comm` | string | Kernel task name (15 bytes max). |
 
-Process fields (`exec`, and `connect` when the process is known):
+Process fields (`exec`, and `connect` and `modbus` when the process is known):
 
 | Field | Type | Description |
 |---|---|---|
@@ -64,7 +65,7 @@ Process fields (`exec`, and `connect` when the process is known):
 | `identity_id` | integer | Process identity id used by policy (0 = unknown, 1 = the agent). |
 | `identity` | object | The identity: `exe`, `sha256`, `unit`, `container_image`, `user`, `id`, `partial`, `inferred`. |
 
-Network fields (`connect`, `alert`):
+Network fields (`connect`, `modbus`, `alert`):
 
 | Field | Type | Description |
 |---|---|---|
@@ -77,7 +78,23 @@ Network fields (`connect`, `alert`):
 | `ethertype` | string | Packet sockets: the ethertype, e.g. `0x0003`. |
 | `verdict` | string | `allow` or `deny` (what the kernel did). |
 | `mode` | string | Mode the kernel was in: `learn`, `audit` or `enforce`. |
-| `flags` | array of string | `unknown_identity`, `would_deny` (enforce mode would deny), `audit_rule`, `no_rule`, `raw_socket`, `observe_only`, `no_process`, `uncovered`. |
+| `flags` | array of string | `unknown_identity`, `would_deny` (enforce mode would deny), `audit_rule`, `no_rule`, `raw_socket`, `observe_only`, `no_process`, `uncovered`, `ot_guard` (an OT guard decided: the port is guarded and no rule names it, or a Modbus function code is not allowed). |
+
+Modbus fields (`modbus`; the request fields only when `modbus_status` is `ok`):
+
+| Field | Type | Description |
+|---|---|---|
+| `modbus_message` | string | `request` (client to server) or `response` (only exception responses are reported). |
+| `modbus_status` | string | `ok`, `malformed` (MBAP protocol id not 0, or length outside 2..254) or `uninspected` (the stream position was lost, or more than 8 frames in one segment). |
+| `modbus_transaction` | integer | MBAP transaction id. |
+| `modbus_length` | integer | MBAP length field (unit id + PDU bytes). |
+| `modbus_unit_id` | integer | MBAP unit id (slave address behind a gateway). |
+| `modbus_function_code` | integer | Function code (1..127; the exception bit is removed). |
+| `modbus_function` | string | Its name: `read_coils`, `read_holding_registers`, `write_single_coil`, `write_multiple_registers`, `diagnostics`... or `other`. |
+| `modbus_exception` | integer | Exception code of an exception response (only present on those). |
+
+Requests are reported once per minute per (connection, unit, function) when
+allowed, and at most once per second when they break the allow-list.
 
 Alert fields (`alert`):
 
@@ -129,6 +146,7 @@ Disable rules with `[alerts] disabled_rules`, or all with `enabled = false`.
 | `verdict` | `event.outcome` (`deny` = `failure`), `event.type` includes `denied` |
 | `rule`, `summary`, `severity` | `rule.id`, `rule.name`, `rule.description`, `event.severity` (syslog scale) |
 | `indicator` | `threat.indicator.ip` |
+| `event` = `modbus` | `network.protocol` `modbus`, `event.action` `modbus`; the `modbus_*` fields under `nexwarden.*` |
 | everything else | `nexwarden.<field>` |
 
 `related.ip`, `related.user` and `related.hash` are filled for pivoting.
@@ -143,6 +161,7 @@ Disable rules with `[alerts] disabled_rules`, or all with `enabled = false`.
 | `connect` with a peer | Network Activity (4001) | Open (1), or Refuse (5) when denied |
 | `connect`, `hook = listen` | Network Activity (4001) | Listen (7) |
 | `connect` without a peer (socket creation) | Network Activity (4001) | Other (99) |
+| `modbus` | Network Activity (4001) | Open (1), or Refuse (5) when denied; `modbus_*` under `unmapped.nexwarden` |
 | `exec` / `exit` | Process Activity (1007) | Launch (1) / Terminate (2) |
 | `alert` | Detection Finding (2004) | Create (1) |
 
@@ -158,16 +177,16 @@ Alerts put the rule in `finding_info` and the network/process context in
 
 `format = "cef"` on syslog sinks:
 `CEF:0|NEXKERNEL|NexWarden|<version>|<signature>|<name>|<severity>|<extension>`.
-Signatures are `net:<hook>`, `proc:exec`, `proc:exit` or the alert rule id.
+Signatures are `net:<hook>`, `ot:modbus:<function>`, `proc:exec`, `proc:exit` or the alert rule id.
 Extension keys: `rt`, `src`, `spt`, `dst`, `dpt`, `proto`, `deviceDirection`, `act`,
 `dvchost`, `spid`, `sproc`, `suid`, `suser`, `filePath`, `fileHash`, `externalId`,
-`msg`, `cs1` (identity id), `cs2` (systemd unit), `cs3` (flags). Severity: 10
-critical, 8 high, 5 medium (also denies), 3 low, 1 informational.
+`msg`, `cs1` (identity id), `cs2` (systemd unit), `cs3` (flags), `cs4` (Modbus unit id), `cn1` (Modbus function code). Severity: 10
+critical, 8 high (also Modbus violations), 5 medium (also denies), 3 low, 1 informational.
 
 ## Example
 
 ```json
-{"event":"alert","schema_version":"1.0","id":"5f0c1d2e3a4b5c6d-1842","time":"2026-12-04T10:00:00.123456Z",
+{"event":"alert","schema_version":"1.1","id":"5f0c1d2e3a4b5c6d-1842","time":"2026-12-04T10:00:00.123456Z",
  "host":"hmi-01","hook":"connect4","tgid":4242,"ppid":1,"comm":"nginx","exe":"/usr/sbin/nginx",
  "sha256":"…","uid":33,"user":"www-data","unit":"nginx.service","container":null,"partial":false,
  "identity_id":77,"identity":{"exe":"/usr/sbin/nginx","id":77,"…":"…"},"direction":"outbound","family":"inet",

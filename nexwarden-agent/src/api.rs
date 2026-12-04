@@ -866,6 +866,50 @@ impl Agent for Service {
             generation,
         }))
     }
+
+    async fn ot_assets(
+        &self,
+        req: Request<pb::OtAssetsRequest>,
+    ) -> Result<Response<pb::OtAssetsResponse>, Status> {
+        self.authorize(&req, Access::Read, "OtAssets", &Value::Null)?;
+        let days = u64::from(req.into_inner().since_days);
+        let since = if days == 0 {
+            0
+        } else {
+            now_ms().saturating_sub(days * DAY_MS)
+        };
+        let rows = self
+            .0
+            .store
+            .ot_assets(since)
+            .map_err(|e| Status::internal(format!("store: {e:#}")))?;
+        let assets = rows
+            .into_iter()
+            .map(|r| {
+                let v6 = std::net::Ipv6Addr::from(r.key.peer);
+                pb::OtAsset {
+                    peer: v6
+                        .to_ipv4_mapped()
+                        .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+                    protocol: r.asset.name,
+                    transport: proto_name(r.key.protocol),
+                    port: u32::from(r.key.port),
+                    direction: Direction::from_kernel(r.key.direction)
+                        .map_or("outbound", dir_name)
+                        .into(),
+                    identity: r.key.identity,
+                    exe: r.exe.unwrap_or_default(),
+                    user: r.user.unwrap_or_default(),
+                    first_ms: r.asset.first_ms,
+                    last_ms: r.asset.last_ms,
+                    count: r.asset.count,
+                    units: r.asset.units.into_iter().map(u32::from).collect(),
+                    functions: r.asset.functions.into_iter().map(u32::from).collect(),
+                }
+            })
+            .collect();
+        Ok(Response::new(pb::OtAssetsResponse { assets }))
+    }
 }
 
 #[cfg(test)]
@@ -1124,6 +1168,54 @@ mod tests {
                 "RollbackPolicy=error"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ot_assets_are_listed_newest_first() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut s = crate::store::Store::open(d.path()).unwrap();
+            let key = crate::store::OtKey {
+                peer: nexwarden_common::ipv4_mapped([172, 30, 0, 10]),
+                protocol: 6,
+                port: 502,
+                direction: 1,
+                identity: 7,
+            };
+            let now = now_ms();
+            s.add_ot(key, "modbus-tcp", Some((1, 3)), now);
+            s.add_ot(
+                crate::store::OtKey { port: 102, ..key },
+                "s7comm",
+                None,
+                now - 40 * DAY_MS,
+            );
+            s.flush().unwrap();
+        }
+        let (mut c, _, _) = server(d.path(), false).await;
+        let all = c
+            .ot_assets(pb::OtAssetsRequest { since_days: 0 })
+            .await
+            .unwrap()
+            .into_inner()
+            .assets;
+        assert_eq!(all.len(), 2);
+        let a = &all[0];
+        assert_eq!(
+            (a.peer.as_str(), a.protocol.as_str(), a.transport.as_str()),
+            ("172.30.0.10", "modbus-tcp", "tcp")
+        );
+        assert_eq!(
+            (a.direction.as_str(), a.units.clone(), a.functions.clone()),
+            ("outbound", vec![1], vec![3])
+        );
+        let recent = c
+            .ot_assets(pb::OtAssetsRequest { since_days: 30 })
+            .await
+            .unwrap()
+            .into_inner()
+            .assets;
+        assert_eq!(recent.len(), 1);
     }
 
     #[tokio::test]

@@ -1,0 +1,32 @@
+# OPC UA (TCP 4840 binary, TCP 4843 over TLS)
+#
+# Protocol: the vendor-neutral industrial information model. OPC UA servers
+# run on PLCs, gateways and SCADA servers; clients browse the address space,
+# subscribe to values, write variables and call methods.
+#
+# Risk: security modes "None" and anonymous login are common in the field.
+# A client can write variables or call methods that move the process, and OPC
+# UA servers have a history of parser bugs reachable before authentication.
+# OPC UA also often bridges IT and OT zones, so who may reach it matters.
+#
+# This pack defines the `opc-ua` guard: only processes that a rule names for
+# ports 4840/4843 may connect to them, and only to the servers that rule gives.
+#
+# Audit-only until the policy lists `opc-ua` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/opc-ua.yaml]
+#   rules:
+#     - name: historian-opcua
+#       selector: { unit: historian.service }
+#       network:
+#         - { protocol: tcp, cidr: 10.50.0.20/32, ports: [4840, 4843] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-opc-ua
+  description: Only named processes may speak OPC UA, only to named servers.
+guards:
+  - name: opc-ua
+    description: OPC UA clients to servers (binary and TLS)
+    tcp: [4840, 4843]

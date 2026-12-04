@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
+#
+# NexWarden OT lab (README.md): a PLC, an HMI that reads it, and an attacker
+# that writes to it, on one cell network. NexWarden runs on the docker host.
+name: nexwarden-ot-lab
+
+x-lab: &lab
+  build: .
+  image: nexwarden-ot-lab:latest
+  init: true
+  restart: unless-stopped
+
+services:
+  plc:
+    <<: *lab
+    command: ["python3", "/lab/plc.py"]
+    networks:
+      cell:
+        ipv4_address: 172.30.0.10
+
+  hmi:
+    <<: *lab
+    depends_on: [plc]
+    command: ["/opt/hmi/bin/hmi", "/lab/client.py", "poll", "2"]
+    networks:
+      cell:
+        ipv4_address: 172.30.0.20
+
+  attacker:
+    <<: *lab
+    depends_on: [plc]
+    command: ["python3", "/lab/client.py", "attack", "5"]
+    networks:
+      cell:
+        ipv4_address: 172.30.0.66
+
+networks:
+  cell:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

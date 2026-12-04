@@ -228,6 +228,47 @@ impl Agent for Mock {
         }))
     }
 
+    async fn ot_assets(
+        &self,
+        req: Request<pb::OtAssetsRequest>,
+    ) -> Result<Response<pb::OtAssetsResponse>, Status> {
+        let a = |peer: &str,
+                 protocol: &str,
+                 port: u32,
+                 exe: &str,
+                 units: Vec<u32>,
+                 functions: Vec<u32>| pb::OtAsset {
+            peer: peer.into(),
+            protocol: protocol.into(),
+            transport: "tcp".into(),
+            port,
+            direction: "outbound".into(),
+            identity: 42,
+            exe: exe.into(),
+            user: "historian".into(),
+            first_ms: T0,
+            last_ms: T0 + 5_000,
+            count: 1_200,
+            units,
+            functions,
+        };
+        let mut assets = vec![
+            a(
+                "10.20.0.11",
+                "modbus-tcp",
+                502,
+                "/opt/historian/bin/collector",
+                vec![1, 2],
+                vec![3, 4],
+            ),
+            a("10.20.0.30", "opc-ua", 4840, "", vec![], vec![]),
+        ];
+        if req.get_ref().since_days == 1 {
+            assets.truncate(1);
+        }
+        Ok(Response::new(pb::OtAssetsResponse { assets }))
+    }
+
     async fn export(
         &self,
         _: Request<pb::ExportRequest>,
@@ -426,6 +467,11 @@ async fn read_only_commands() {
     insta::assert_snapshot!(
         "flows_unknown",
         cli(&s, &["flows", "--identity", "nginx"]).await
+    );
+    insta::assert_snapshot!("ot_assets", cli(&s, &["ot", "assets"]).await);
+    insta::assert_snapshot!(
+        "ot_assets_json",
+        cli(&s, &["--json", "ot", "assets", "--since-days", "1"]).await
     );
     insta::assert_snapshot!("events", cli(&s, &["events"]).await);
     insta::assert_snapshot!(

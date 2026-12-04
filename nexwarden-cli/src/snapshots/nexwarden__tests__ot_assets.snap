@@ -1,0 +1,8 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"ot\", \"assets\"]).await"
+---
+exit: 0
+PEER        PROTOCOL    PORT      DIR       PROCESS                       SEEN  UNITS  FUNCTIONS  FIRST SEEN            LAST SEEN
+10.20.0.11  modbus-tcp  502/tcp   outbound  /opt/historian/bin/collector  1200  1,2    3,4        2026-11-30T00:53:20Z  2026-11-30T00:53:25Z
+10.20.0.30  opc-ua      4840/tcp  outbound  identity 42                   1200  -      -          2026-11-30T00:53:20Z  2026-11-30T00:53:25Z

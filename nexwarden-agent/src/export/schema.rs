@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 /// Version of the native schema (`schema_version`). Minor: fields added; major:
 /// a field renamed, removed or changing type.
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "1.1";
 /// ECS version the `ecs` rendering follows.
 pub const ECS_VERSION: &str = "8.17.0";
 /// OCSF version the `ocsf` rendering follows.
@@ -51,7 +51,7 @@ fn n(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(Value::as_u64)
 }
 
-/// The native event type: `exec`, `exit`, `connect` or `alert`.
+/// The native event type: `exec`, `exit`, `connect`, `modbus` or `alert`.
 pub fn kind(v: &Value) -> &str {
     s(v, "event").unwrap_or("unknown")
 }
@@ -79,11 +79,13 @@ pub fn unix_ms(v: &Value) -> i64 {
 }
 
 /// Severity: `low`, `medium`, `high` or `critical` for alerts, `medium` for
-/// (would-be) denies, otherwise `info`.
+/// (would-be) denied connections, `high` for (would-be) denied Modbus requests,
+/// otherwise `info`.
 pub fn severity(v: &Value) -> &str {
     match kind(v) {
         "alert" => s(v, "severity").unwrap_or("medium"),
         "connect" if is_decision(v) => "medium",
+        "modbus" if is_decision(v) => "high",
         _ => "info",
     }
 }
@@ -123,7 +125,8 @@ pub fn message(v: &Value) -> String {
         "exit" => format!("exit {who}"),
         "alert" => s(v, "summary").map_or_else(|| format!("alert {who}"), str::to_owned),
         _ => {
-            let hook = s(v, "hook").unwrap_or("");
+            let modbus = modbus_action(v);
+            let hook = modbus.as_deref().or(s(v, "hook")).unwrap_or("");
             let verdict = if flag(v, "would_deny") {
                 "would_deny"
             } else {
@@ -143,6 +146,29 @@ pub fn message(v: &Value) -> String {
         }
     }
 }
+
+/// `modbus <function> unit <id>` (or `modbus <status>`) for Modbus events.
+fn modbus_action(v: &Value) -> Option<String> {
+    if kind(v) != "modbus" {
+        return None;
+    }
+    Some(match (s(v, "modbus_function"), n(v, "modbus_unit_id")) {
+        (Some(f), Some(u)) => format!("modbus {f} unit {u}"),
+        _ => format!("modbus {}", s(v, "modbus_status").unwrap_or("frame")),
+    })
+}
+
+/// Native fields ECS and OCSF have no place for, kept under `nexwarden`.
+const UNMAPPED: [&str; 8] = [
+    "modbus_message",
+    "modbus_status",
+    "modbus_transaction",
+    "modbus_length",
+    "modbus_unit_id",
+    "modbus_function_code",
+    "modbus_function",
+    "modbus_exception",
+];
 
 /// (source, destination) as the network sees them: the initiator is the source.
 fn src_dst(v: &Value) -> (Option<SocketAddr>, Option<SocketAddr>) {
@@ -261,7 +287,10 @@ pub fn ecs(v: &Value) -> Value {
             put(&mut m, "event.action", "exit");
         }
         _ => {
-            let hook = s(v, "hook").unwrap_or("");
+            let hook = s(v, "hook").unwrap_or(kind);
+            if kind == "modbus" {
+                put(&mut m, "network.protocol", "modbus");
+            }
             let ty = if denied {
                 json!(["connection", "denied"])
             } else if hook == "sock_create" || hook == "packet_socket" {
@@ -358,7 +387,10 @@ pub fn ecs(v: &Value) -> Value {
         "trigger",
         "trigger_id",
         "severity",
-    ] {
+    ]
+    .into_iter()
+    .chain(UNMAPPED)
+    {
         if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
             put(&mut m, &format!("nexwarden.{k}"), x.clone());
         }
@@ -514,7 +546,10 @@ pub fn ocsf(v: &Value) -> Value {
         "trigger",
         "trigger_id",
         "indicator",
-    ] {
+    ]
+    .into_iter()
+    .chain(UNMAPPED)
+    {
         if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
             unmapped.insert(k.to_owned(), x.clone());
         }
@@ -554,6 +589,19 @@ pub fn cef(v: &Value) -> String {
                 "allowed"
             };
             (format!("net:{hook}"), format!("{hook} {what}"))
+        }
+        "modbus" => {
+            let what = if s(v, "verdict") == Some("deny") {
+                "denied"
+            } else if flag(v, "would_deny") || flag(v, "audit_rule") {
+                "violation"
+            } else {
+                "allowed"
+            };
+            let f = s(v, "modbus_function")
+                .or(s(v, "modbus_status"))
+                .unwrap_or("frame");
+            (format!("ot:modbus:{f}"), format!("modbus {f} {what}"))
         }
         k => (format!("proc:{k}"), format!("process {k}")),
     };
@@ -616,6 +664,16 @@ pub fn cef(v: &Value) -> String {
                     .join(",")
             }),
     );
+    add(
+        "cs4Label",
+        n(v, "modbus_unit_id").map(|_| "modbusUnitId".into()),
+    );
+    add("cs4", n(v, "modbus_unit_id").map(|u| u.to_string()));
+    add(
+        "cn1Label",
+        n(v, "modbus_function_code").map(|_| "modbusFunctionCode".into()),
+    );
+    add("cn1", n(v, "modbus_function_code").map(|f| f.to_string()));
     let ext: Vec<String> = ext
         .iter()
         .map(|(k, x)| format!("{k}={}", cef_value(x)))

@@ -183,7 +183,7 @@ fn status(cli: &Path, pred: &dyn Fn(&Value) -> bool) -> anyhow::Result<Value> {
 }
 
 /// Kills the child on drop so a failed assertion never leaves anything running.
-struct Guard(Child);
+pub(crate) struct Guard(pub(crate) Child);
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = Command::new("kill")
@@ -193,7 +193,7 @@ impl Drop for Guard {
     }
 }
 
-fn effective_uid() -> anyhow::Result<u32> {
+pub(crate) fn effective_uid() -> anyhow::Result<u32> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     let line = status
         .lines()
@@ -251,7 +251,7 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mount_bpffs() -> anyhow::Result<()> {
+pub(crate) fn mount_bpffs() -> anyhow::Result<()> {
     let mounts = std::fs::read_to_string("/proc/mounts")?;
     if !mounts
         .lines()
@@ -267,9 +267,18 @@ fn mount_bpffs() -> anyhow::Result<()> {
 }
 
 fn start_agent(agent: &Path) -> anyhow::Result<(Guard, Receiver<Value>)> {
+    start_agent_with(agent, Path::new(&format!("{DIR}/config.toml")))
+}
+
+/// Starts the agent with `config` and waits until it is ready; its stdout events
+/// arrive on the receiver.
+pub(crate) fn start_agent_with(
+    agent: &Path,
+    config: &Path,
+) -> anyhow::Result<(Guard, Receiver<Value>)> {
     let mut child = Command::new(agent)
         .arg("--config")
-        .arg(format!("{DIR}/config.toml"))
+        .arg(config)
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", agent.display()))?;
@@ -291,10 +300,10 @@ fn start_agent(agent: &Path) -> anyhow::Result<(Guard, Receiver<Value>)> {
     Ok((guard, events.rx))
 }
 
-struct Events {
-    rx: Receiver<Value>,
+pub(crate) struct Events {
+    pub(crate) rx: Receiver<Value>,
     /// This process's tgid as the kernel reports it.
-    host_tgid: u64,
+    pub(crate) host_tgid: u64,
 }
 
 fn connect_event(v: &Value, tgid: u64, remote: &str, protocol: &str) -> bool {
@@ -307,7 +316,11 @@ fn connect_event(v: &Value, tgid: u64, remote: &str, protocol: &str) -> bool {
 
 impl Events {
     /// Next event matching `pred`, skipping others, or an error after `timeout`.
-    fn wait_for(&self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> anyhow::Result<Value> {
+    pub(crate) fn wait_for(
+        &self,
+        timeout: Duration,
+        pred: impl Fn(&Value) -> bool,
+    ) -> anyhow::Result<Value> {
         let deadline = Instant::now() + timeout;
         let verbose = std::env::var_os("NW_IT_VERBOSE").is_some();
         loop {
@@ -490,7 +503,10 @@ impl Events {
                     h("x-nexwarden-signature").is_some_and(|s| s.starts_with("v1=")),
                     "{headers:?}"
                 );
-                ensure!(h("x-nexwarden-schema") == Some("native/1.0"), "{headers:?}");
+                ensure!(
+                    h("x-nexwarden-schema").is_some_and(|s| s.starts_with("native/1.")),
+                    "{headers:?}"
+                );
                 ensure!(
                     alerts.iter().all(|a| a["event"] == "alert"),
                     "only alerts go to the webhook"
@@ -524,7 +540,9 @@ impl Events {
             );
         }
         ensure!(
-            lines.iter().all(|v| v["schema_version"] == "1.0"
+            lines.iter().all(|v| v["schema_version"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1."))
                 && v["id"].is_string()
                 && v["host"].is_string()),
             "unstamped event in the file sink"

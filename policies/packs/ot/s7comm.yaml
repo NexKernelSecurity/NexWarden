@@ -1,0 +1,33 @@
+# Siemens S7comm / S7comm-plus (TCP 102, ISO-TSAP over TPKT/COTP)
+#
+# Protocol: how Siemens SIMATIC S7-300/400/1200/1500 PLCs talk to TIA Portal /
+# STEP 7, WinCC HMIs and OPC servers: read/write of data blocks, program
+# upload/download, CPU start/stop.
+#
+# Risk: older S7 CPUs have no authentication; newer ones protect only some
+# operations. A process reaching TCP 102 can stop the CPU, download modified
+# logic (the Stuxnet path) or rewrite process values. TCP 102 is also used by
+# other ISO-TSAP services (e.g. IEC 61850 MMS), which this guard covers too.
+#
+# This pack defines the `s7comm` guard: only processes that a rule names for
+# port 102 may connect to it, and only to the PLCs that rule gives. Keep
+# engineering tools (program download) separate from HMIs in your rules.
+#
+# Audit-only until the policy lists `s7comm` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/s7comm.yaml]
+#   rules:
+#     - name: wincc-s7
+#       selector: { exe: /opt/wincc/bin/*, user: wincc }
+#       network:
+#         - { protocol: tcp, cidr: 10.40.1.0/24, ports: [102] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-s7comm
+  description: Only named processes may speak S7comm (ISO-TSAP), only to named PLCs.
+guards:
+  - name: s7comm
+    description: S7comm / ISO-TSAP clients to Siemens PLCs
+    tcp: [102]

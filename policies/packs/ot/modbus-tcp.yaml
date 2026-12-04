@@ -1,0 +1,42 @@
+# Modbus/TCP (TCP 502)
+#
+# Protocol: the de facto PLC/RTU protocol. A client (HMI, SCADA server,
+# historian, engineering tool) sends requests to a server (PLC, RTU, gateway,
+# drive, meter); each request is a 7-byte MBAP header and a function code that
+# reads (1-4) or writes (5, 6, 15, 16) coils and registers, or does
+# diagnostics (8).
+#
+# Risk: Modbus has no authentication and no integrity. Any process that can
+# open TCP 502 to a PLC can write setpoints, force coils or restart the
+# device's communications (function 8). A compromised jump host or HMI is one
+# connect() away from the physical process.
+#
+# This pack defines the `modbus-tcp` guard: only processes that a rule names
+# for port 502 may connect to it, and only to the addresses that rule gives.
+# With `inspect: modbus` NexWarden also checks every request's function code
+# against the rule's allow-list (default: read-only 1, 2, 3, 4).
+#
+# The guard is audit-only (violations are flagged as `ot_guard`) until the
+# policy lists it in `enforceGuards`. See docs/OT-SAFETY.md before enforcing.
+#
+# Grant access in your policy, e.g. only the HMI binary, read-only, to the PLC
+# subnet, and writes of two registers to one PLC:
+#
+#   include: [packs/ot/modbus-tcp.yaml]
+#   enforceGuards: [modbus-tcp]          # after a clean audit period
+#   rules:
+#     - name: hmi-modbus
+#       selector: { exe: /opt/scada/bin/hmi, user: scada }
+#       network:
+#         - { protocol: tcp, cidr: 10.20.0.0/24, ports: [502] }            # reads
+#         - { protocol: tcp, cidr: 10.20.0.10/32, ports: [502], modbus: { functions: [3, 6] } }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-modbus-tcp
+  description: Only named processes may speak Modbus/TCP, only to named PLCs, only allowed function codes.
+guards:
+  - name: modbus-tcp
+    description: Modbus/TCP clients to PLCs and RTUs
+    tcp: [502]
+    inspect: modbus

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- OT/ICS protection (docs/OT-SAFETY.md):
+  - **OT rule packs** in `policies/packs/ot/` for Modbus/TCP, DNP3, S7comm, OPC UA, EtherNet/IP (CIP), BACnet/IP, IEC 60870-5-104 and MQTT. Each defines a **guard**: only permissions that name the protocol's port open it, so only the processes a rule names may talk the protocol, and only to that rule's addresses. Guards also apply to unknown and uncovered processes, whatever `defaultAction` says. New policy keys `guards` and `enforceGuards`; a guard is audit-only (flag `ot_guard`) unless the policy lists it in `enforceGuards`, and blocks only in enforce mode.
+  - **Modbus/TCP function-code allow-lists:** `modbus: { functions: [...] }` on permissions to the inspected port (default read-only 1-4). Two `cgroup_skb` programs parse the MBAP header and function code of every request on tracked connections (up to 8 frames per segment, frame boundaries tracked by TCP sequence number) and drop disallowed requests when enforced. New `modbus` event with unit id, function code, transaction, status and exception code; verifier-bounded parser shared with userspace in `nexwarden_common::modbus`.
+  - **Passive asset inventory:** `nexwarden ot assets` (API `OtAssets`) lists OT peers by protocol with the local process, counts, first/last seen, and Modbus units and function codes.
+  - **Event schema 1.1:** `modbus` events and the `ot_guard` flag; ECS, OCSF and CEF mappings; `modbus` export filter (`decision` includes Modbus violations); Wazuh rules 100720-100723.
+  - `examples/ot-lab/`: docker-compose lab with a simulated PLC, an HMI and an attacker, plus `cargo xtask ot-lab-test`; a cargo-fuzz target for the MBAP parser (`fuzz/`).
 - Security-stack integration (docs/EXPORT.md, docs/EVENTS.md):
   - **Event export:** `[[sink.<type>]]` sinks for JSON lines files (rotation), syslog (RFC 5424 or CEF over UDP/TCP/TLS), Wazuh (decoder and rules in `deploy/wazuh/`), Elasticsearch/OpenSearch (`_bulk`, ECS documents, idempotent by event id), Splunk HEC, OpenTelemetry logs (OTLP/gRPC) and HMAC-SHA256-signed webhooks. Each sink has its own bounded queue, batching, retry with exponential backoff and a bounded disk spool that keeps order and survives restarts; delivery is at least once. A sink that cannot start is skipped, never stopping the agent.
   - **Event schema 1.0:** every exported event carries `schema_version`, a unique `id` and `host`; all fields are documented, with ECS 8.17 and OCSF 1.4 (Network Activity, Process Activity, Detection Finding) renderings and CEF.
@@ -27,6 +33,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ### Changed
 
 - The JSON-lines API socket is replaced by the gRPC API. `policy diff` now exits 6 (not 2) when something would be blocked: 2 is reserved for usage errors.
+- `nw_fork` finds `sched_process_fork` `child_pid` in the running kernel's format file at load time, so the agent also starts on kernels where the comm fields became `__data_loc` strings (it refused to start there); the child's comm is taken from the parent.
 
 - Policies (`nexwarden-policy`, docs/POLICY.md):
   - **Format:** YAML `nexwarden/v1` with process selectors (exe/unit/image globs, sha256, user), permissions (direction, protocol, CIDR or DNS name, ports and ranges) and `include` of rule packs.

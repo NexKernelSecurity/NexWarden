@@ -313,7 +313,10 @@ async fn webhook_payloads_are_signed() {
         r.header("x-nexwarden-signature").unwrap(),
         http::signature(b"other", ts, &r.body)
     );
-    assert_eq!(r.header("x-nexwarden-schema"), Some("native/1.0"));
+    assert_eq!(
+        r.header("x-nexwarden-schema"),
+        Some(format!("native/{}", schema::SCHEMA_VERSION).as_str())
+    );
     assert_eq!(r.header("x-tenant"), Some("plant-a"));
     let body: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(body, vec![ev(1), ev(2)]);

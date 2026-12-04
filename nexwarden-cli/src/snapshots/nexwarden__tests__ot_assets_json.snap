@@ -1,0 +1,30 @@
+---
+source: nexwarden-cli/src/tests.rs
+expression: "cli(&s, &[\"--json\", \"ot\", \"assets\", \"--since-days\", \"1\"]).await"
+---
+exit: 0
+{
+  "assets": [
+    {
+      "peer": "10.20.0.11",
+      "protocol": "modbus-tcp",
+      "transport": "tcp",
+      "port": 502,
+      "direction": "outbound",
+      "identity": 42,
+      "exe": "/opt/historian/bin/collector",
+      "user": "historian",
+      "first_ms": 1796000000000,
+      "last_ms": 1796000005000,
+      "count": 1200,
+      "units": [
+        1,
+        2
+      ],
+      "functions": [
+        3,
+        4
+      ]
+    }
+  ]
+}

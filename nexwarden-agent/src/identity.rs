@@ -4,8 +4,12 @@
 //! Classify stage: process identity, stable `identity_id`, and publishing
 //! `tgid -> identity_id` into the kernel `IDENTITY` map.
 
-use nexwarden_common::Config as KernelConfig;
-use nexwarden_policy::{ProcessIdentity, compile::Entry, identity::AGENT_IDENTITY};
+use nexwarden_common::{Config as KernelConfig, ModbusSettings};
+use nexwarden_policy::{
+    ProcessIdentity,
+    compile::{Entry, ModbusEntry},
+    identity::AGENT_IDENTITY,
+};
 use serde::Serialize;
 
 use crate::{
@@ -42,6 +46,13 @@ pub trait KernelMaps {
     fn clear_policy_bank(&mut self, generation: u32) -> anyhow::Result<usize>;
     /// Adds one entry to the policy bank of `generation`.
     fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()>;
+    /// Replaces the Modbus bank of `generation`: its allow-lists and settings.
+    fn write_modbus_bank(
+        &mut self,
+        generation: u32,
+        settings: &ModbusSettings,
+        entries: &[ModbusEntry],
+    ) -> anyhow::Result<()>;
     /// Entries in use and capacity of the maps the agent writes (Prometheus).
     fn usage(&self) -> Vec<crate::metrics::MapUsage> {
         Vec::new()
@@ -181,6 +192,7 @@ pub mod tests {
         pub fail_writes: bool,
         pub cfg: KernelConfig,
         pub banks: [BTreeMap<(u32, PolicyKeyOrd), u32>; 2],
+        pub modbus: [(ModbusSettings, Vec<ModbusEntry>); 2],
     }
 
     impl FakeMaps {
@@ -221,6 +233,15 @@ pub mod tests {
         }
         fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()> {
             self.banks[(generation % 2) as usize].insert((e.prefix_len, e.key), e.action);
+            Ok(())
+        }
+        fn write_modbus_bank(
+            &mut self,
+            generation: u32,
+            settings: &ModbusSettings,
+            entries: &[ModbusEntry],
+        ) -> anyhow::Result<()> {
+            self.modbus[(generation % 2) as usize] = (*settings, entries.to_vec());
             Ok(())
         }
     }

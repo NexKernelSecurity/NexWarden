@@ -1,0 +1,35 @@
+# An OT jump host / HMI in a cell zone (IEC 62443 terms: this host is the end of
+# the conduit from the supervisory zone into the cell). Every OT pack is included,
+# so any process speaking an industrial protocol is flagged unless a rule below
+# names it. Only Modbus is enforced, after an audit period showed no violations
+# from legitimate software. See docs/OT-SAFETY.md.
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: ot-jump-host
+  description: HMI on the line-3 cell network
+  author: ot-team
+defaultAction: allow          # other traffic: governed by the rules below only
+include:
+  - ../packs/ot/modbus-tcp.yaml
+  - ../packs/ot/dnp3.yaml
+  - ../packs/ot/s7comm.yaml
+  - ../packs/ot/opc-ua.yaml
+  - ../packs/ot/ethernet-ip.yaml
+  - ../packs/ot/bacnet.yaml
+  - ../packs/ot/iec-104.yaml
+  - ../packs/ot/mqtt.yaml
+enforceGuards: [modbus-tcp]
+rules:
+  - name: hmi
+    description: The HMI polls the line-3 PLCs and may write two setpoint registers on PLC 10.
+    selector: { exe: /opt/scada/bin/hmi, user: scada }
+    network:
+      - { protocol: tcp, cidr: 10.20.3.0/24, ports: [502] }
+      - { protocol: tcp, cidr: 10.20.3.10/32, ports: [502], modbus: { functions: [1, 2, 3, 4, 6] } }
+      - { protocol: tcp, cidr: 10.20.0.5/32, ports: [4840] }
+  - name: edge-agent
+    description: Publishes line telemetry to the site broker.
+    selector: { unit: edge-agent.service }
+    network:
+      - { protocol: tcp, cidr: 10.10.0.50/32, ports: [8883] }

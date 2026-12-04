@@ -1,0 +1,34 @@
+# DNP3 (TCP and UDP 20000)
+#
+# Protocol: Distributed Network Protocol 3, used between SCADA masters and
+# outstations (RTUs, IEDs) in electric, water and oil & gas utilities. The
+# master polls data and issues control operations (select/operate, direct
+# operate), time sync and restarts.
+#
+# Risk: without DNP3 Secure Authentication (rarely deployed) any process that
+# reaches an outstation can operate breakers, change setpoints, cold-restart
+# the device or freeze counters. Unsolicited responses can also be spoofed.
+#
+# This pack defines the `dnp3` guard: only processes that a rule names for port
+# 20000 may talk to it, and only to the outstations that rule gives. NexWarden
+# checks who connects and where, not DNP3 function codes.
+#
+# Audit-only until the policy lists `dnp3` in `enforceGuards`
+# (see docs/OT-SAFETY.md).
+#
+#   include: [packs/ot/dnp3.yaml]
+#   rules:
+#     - name: scada-master-dnp3
+#       selector: { unit: scada-master.service }
+#       network:
+#         - { protocol: tcp, cidr: 10.30.0.0/24, ports: [20000] }
+apiVersion: nexwarden/v1
+kind: RulePack
+metadata:
+  name: ot-dnp3
+  description: Only named processes may speak DNP3, only to named outstations.
+guards:
+  - name: dnp3
+    description: DNP3 masters to outstations
+    tcp: [20000]
+    udp: [20000]
