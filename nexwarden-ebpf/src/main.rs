@@ -83,8 +83,10 @@ static MODBUS_SEEN: LruHashMap<[u64; 2], u64> = LruHashMap::with_max_entries(163
 // Verified against /sys/kernel/tracing/events/*/format by nexwardend before attaching.
 
 const EXEC_FILENAME_LOC: usize = 8; // __data_loc char[] filename
-const FORK_CHILD_COMM: usize = 28;
-const FORK_CHILD_PID: usize = 44;
+/// `child_pid` in `sched_process_fork`: 44 up to 6.x, 20 once the comms became
+/// `__data_loc` strings. nexwardend writes the running kernel's offset before loading.
+#[unsafe(no_mangle)]
+static FORK_CHILD_PID: u32 = 44;
 const ISS_OLDSTATE: usize = 16;
 const ISS_NEWSTATE: usize = 20;
 const ISS_SPORT: usize = 24;
@@ -288,8 +290,10 @@ fn nw_fork(ctx: TracePointContext) -> u32 {
 
 fn try_fork(ctx: &TracePointContext) -> Result<(), i64> {
     let parent = current_tgid();
-    // SAFETY: offset inside the record (layout verified by userspace).
-    let child = unsafe { ctx.read_at::<i32>(FORK_CHILD_PID) }.map_err(|e| e as i64)? as u32;
+    // SAFETY: plain read of a load-time constant.
+    let off = unsafe { core::ptr::read_volatile(&FORK_CHILD_PID) } as usize;
+    // SAFETY: offset inside the record (located in the format file by userspace).
+    let child = unsafe { ctx.read_at::<i32>(off) }.map_err(|e| e as i64)? as u32;
     if child == parent {
         return Ok(());
     }
@@ -305,8 +309,8 @@ fn try_fork(ctx: &TracePointContext) -> Result<(), i64> {
         info.gid = (ugid >> 32) as u32;
         // SAFETY: helper with no preconditions.
         info.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
-        // SAFETY: offset inside the record.
-        info.comm = unsafe { ctx.read_at(FORK_CHILD_COMM) }.unwrap_or([0; COMM_LEN]);
+        // The child starts with the parent's comm.
+        info.comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
         info.filename[0] = 0;
         info.flags = 0;
     }

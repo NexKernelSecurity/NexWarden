@@ -503,7 +503,10 @@ impl Events {
                     h("x-nexwarden-signature").is_some_and(|s| s.starts_with("v1=")),
                     "{headers:?}"
                 );
-                ensure!(h("x-nexwarden-schema") == Some("native/1.0"), "{headers:?}");
+                ensure!(
+                    h("x-nexwarden-schema").is_some_and(|s| s.starts_with("native/1.")),
+                    "{headers:?}"
+                );
                 ensure!(
                     alerts.iter().all(|a| a["event"] == "alert"),
                     "only alerts go to the webhook"

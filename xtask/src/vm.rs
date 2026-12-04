@@ -77,11 +77,11 @@ kill -9 "$(systemctl show -p MainPID --value nexwardend)"
 sleep 0.5
 links=$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null | wc -l)
 say "keep: $links links still pinned after SIGKILL: $(ls /sys/fs/bpf/nexwarden/links | tr '\n' ' ')"
-[ "$links" = 12 ] || sd=1   # 12 programs
+[ "$links" = 14 ] || sd=1   # 14 programs
 sleep 4   # Restart=on-failure brings it back after 2 s
 released=$(journalctl -u nexwardend -o cat --no-pager | grep -c 'released link left attached by a previous run')
 say "keep: restarted agent released $released old links, active=$(systemctl is-active nexwardend)"
-[ "$released" -ge 12 ] || sd=1
+[ "$released" -ge 14 ] || sd=1
 systemctl stop nexwardend
 printf '[agent]\non_exit = "detach"\n' > /etc/nexwarden/config.toml
 systemctl start nexwardend && systemctl stop nexwardend

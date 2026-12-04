@@ -90,8 +90,11 @@ fn links_dir(cfg: &Config) -> PathBuf {
 impl Kernel {
     /// Loads the object with the configured ring buffer size and writes MODE.
     pub fn load(cfg: &Config) -> anyhow::Result<Self> {
+        let tfs = tracefs::root().context("tracefs not mounted (/sys/kernel/tracing)")?;
+        let fork_child_pid = tracefs::locate(&tfs, "sched", "sched_process_fork", "child_pid", 4)?;
         let ebpf = EbpfLoader::new()
             .map_max_entries(maps::EVENTS, cfg.agent.ringbuf_bytes)
+            .override_global("FORK_CHILD_PID", &fork_child_pid, true)
             .load(aya::include_bytes_aligned!(concat!(
                 env!("OUT_DIR"),
                 "/nexwarden-ebpf"

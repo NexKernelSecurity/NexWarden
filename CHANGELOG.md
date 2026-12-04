@@ -33,6 +33,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ### Changed
 
 - The JSON-lines API socket is replaced by the gRPC API. `policy diff` now exits 6 (not 2) when something would be blocked: 2 is reserved for usage errors.
+- `nw_fork` finds `sched_process_fork` `child_pid` in the running kernel's format file at load time, so the agent also starts on kernels where the comm fields became `__data_loc` strings (it refused to start there); the child's comm is taken from the parent.
 
 - Policies (`nexwarden-policy`, docs/POLICY.md):
   - **Format:** YAML `nexwarden/v1` with process selectors (exe/unit/image globs, sha256, user), permissions (direction, protocol, CIDR or DNS name, ports and ranges) and `include` of rule packs.
