@@ -14,6 +14,7 @@ use std::{
 };
 
 use crate::model::{DefaultAction, Guard, Inspect, Metadata, PolicyFile, Rule, RulePackFile};
+use crate::sign::Keys;
 
 /// Includes nest at most this deep.
 const MAX_INCLUDE_DEPTH: usize = 8;
@@ -77,6 +78,14 @@ pub enum Error {
     /// Error the parser could not place (e.g. an empty document).
     #[error("{file}: {message}")]
     Syntax {
+        /// File.
+        file: String,
+        /// What is wrong.
+        message: String,
+    },
+    /// Signatures are required and this file's is missing or wrong.
+    #[error("{file}: {message}")]
+    Signature {
         /// File.
         file: String,
         /// What is wrong.
@@ -198,17 +207,35 @@ pub fn from_str(text: &str, origin: &str) -> Result<Policy, Error> {
 
 /// Loads a policy file, resolving `include`s relative to the including file.
 pub fn load(path: &Path) -> Result<Policy, Error> {
+    load_signed(path, &Keys::default())
+}
+
+/// Checks the signature of a file read for the policy (nothing to check without keys).
+fn check_signature(keys: &Keys, path: &Path, text: &str) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    keys.verify_file(path, text.as_bytes())
+}
+
+/// As [`load`], but with `keys` configured the policy file and every included file
+/// must carry a valid `<file>.minisig` by one of them.
+pub fn load_signed(path: &Path, keys: &Keys) -> Result<Policy, Error> {
     let file = path.display().to_string();
     let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
         file: file.clone(),
         source,
+    })?;
+    check_signature(keys, path, &text).map_err(|message| Error::Signature {
+        file: file.clone(),
+        message,
     })?;
     let f: PolicyFile = parse(&text, &file)?;
     let mut sources = vec![Source { file, text }];
     let mut parts = Parts::default();
     let mut stack = vec![canonical(path)];
     for inc in &f.include {
-        include(path, 0, inc, &mut stack, &mut sources, &mut parts)?;
+        include(path, 0, inc, &mut stack, &mut sources, &mut parts, keys)?;
     }
     parts.rules.extend(f.rules.into_iter().map(|r| (r, 0)));
     parts.guards.extend(f.guards.into_iter().map(|g| (g, 0)));
@@ -234,6 +261,7 @@ fn include(
     stack: &mut Vec<PathBuf>,
     sources: &mut Vec<Source>,
     out: &mut Parts,
+    keys: &Keys,
 ) -> Result<(), Error> {
     let at = |sources: &Vec<Source>, message: String| {
         sources[from_idx].error_at(inc, Some("include"), 1, message)
@@ -259,12 +287,16 @@ fn include(
         )
     })?;
     let file = path.display().to_string();
+    check_signature(keys, &path, &text).map_err(|message| Error::Signature {
+        file: file.clone(),
+        message,
+    })?;
     let pack: RulePackFile = parse(&text, &file)?;
     sources.push(Source { file, text });
     let idx = sources.len() - 1;
     stack.push(key);
     for inner in &pack.include {
-        include(&path, idx, inner, stack, sources, out)?;
+        include(&path, idx, inner, stack, sources, out, keys)?;
     }
     stack.pop();
     out.rules.extend(pack.rules.into_iter().map(|r| (r, idx)));
@@ -444,6 +476,60 @@ mod tests {
                 "no position: {e}"
             );
         }
+    }
+
+    #[test]
+    fn signed_loading_checks_the_policy_and_every_include() {
+        use crate::sign::{
+            signature_path,
+            tests::{keypair, sign},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (keys, sk) = keypair();
+        let w = |name: &str, body: &str, signed: bool| {
+            let p = d.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let sig = signature_path(&p);
+            if signed {
+                std::fs::write(sig, sign(&sk, body.as_bytes())).unwrap();
+            } else {
+                let _ = std::fs::remove_file(sig);
+            }
+        };
+        let pack = "apiVersion: nexwarden/v1
+kind: RulePack
+metadata: { name: ntp }
+rules:
+  - name: chrony
+    selector: { exe: /usr/sbin/chronyd }
+";
+        w("ntp.yaml", pack, true);
+        w(
+            "p.yaml",
+            &format!(
+                "{MIN}include: [ntp.yaml]
+"
+            ),
+            true,
+        );
+        let p = d.path().join("p.yaml");
+        assert_eq!(load_signed(&p, &keys).unwrap().rules.len(), 1);
+
+        // An unsigned include is rejected, and so is one changed after signing.
+        w("ntp.yaml", pack, false);
+        let e = load_signed(&p, &keys).unwrap_err();
+        assert!(
+            matches!(e, Error::Signature { ref file, .. } if file.ends_with("ntp.yaml")),
+            "{e}"
+        );
+        w("ntp.yaml", pack, true);
+        std::fs::write(d.path().join("ntp.yaml"), pack.replace("chronyd", "evil")).unwrap();
+        assert!(matches!(
+            load_signed(&p, &keys),
+            Err(Error::Signature { .. })
+        ));
+        // Without keys, nothing is checked.
+        assert_eq!(load(&p).unwrap().rules.len(), 1);
     }
 
     #[test]

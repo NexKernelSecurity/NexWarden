@@ -53,6 +53,8 @@ tempfile = { version = "3", default-features = false }
 schemars = { version = "1.2", default-features = false, features = ["std", "derive"] }
 serde_yaml_ng = { version = "0.10", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
+minisign-verify = { version = "0.3.0", default-features = false }
+minisign = { version = "0.10.0", default-features = false }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 nexwarden-policy = { path = "nexwarden-policy", version = "0.1.0" }
 nexwarden-api = { path = "nexwarden-api", version = "0.1.0" }

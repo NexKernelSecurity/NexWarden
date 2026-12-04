@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 /// Version of the native schema (`schema_version`). Minor: fields added; major:
 /// a field renamed, removed or changing type.
-pub const SCHEMA_VERSION: &str = "1.1";
+pub const SCHEMA_VERSION: &str = "1.2";
 /// ECS version the `ecs` rendering follows.
 pub const ECS_VERSION: &str = "8.17.0";
 /// OCSF version the `ocsf` rendering follows.
@@ -86,6 +86,7 @@ pub fn severity(v: &Value) -> &str {
         "alert" => s(v, "severity").unwrap_or("medium"),
         "connect" if is_decision(v) => "medium",
         "modbus" if is_decision(v) => "high",
+        "security" => "low",
         _ => "info",
     }
 }
@@ -124,6 +125,14 @@ pub fn message(v: &Value) -> String {
         "exec" => format!("exec {who}"),
         "exit" => format!("exit {who}"),
         "alert" => s(v, "summary").map_or_else(|| format!("alert {who}"), str::to_owned),
+        "security" => {
+            let action = s(v, "action").unwrap_or("security");
+            match (n(v, "target"), s(v, "op")) {
+                (Some(t), _) => format!("{action} {who} -> pid {t}"),
+                (None, Some(op)) => format!("{action} {op} {who}"),
+                (None, None) => format!("{action} {who}"),
+            }
+        }
         _ => {
             let modbus = modbus_action(v);
             let hook = modbus.as_deref().or(s(v, "hook")).unwrap_or("");
@@ -159,7 +168,12 @@ fn modbus_action(v: &Value) -> Option<String> {
 }
 
 /// Native fields ECS and OCSF have no place for, kept under `nexwarden`.
-const UNMAPPED: [&str; 8] = [
+const UNMAPPED: [&str; 13] = [
+    "action",
+    "op",
+    "target",
+    "target_identity_id",
+    "check",
     "modbus_message",
     "modbus_status",
     "modbus_transaction",
@@ -286,6 +300,12 @@ pub fn ecs(v: &Value) -> Value {
             put(&mut m, "event.type", json!(["end"]));
             put(&mut m, "event.action", "exit");
         }
+        "security" => {
+            put(&mut m, "event.category", json!(["process"]));
+            put(&mut m, "event.type", json!(["access"]));
+            put(&mut m, "event.action", opt(v, "action"));
+            put(&mut m, "process.target.pid", opt(v, "target"));
+        }
         _ => {
             let hook = s(v, "hook").unwrap_or(kind);
             if kind == "modbus" {
@@ -407,6 +427,8 @@ pub fn ocsf(v: &Value) -> Value {
         "exec" => (1007, 1, 1, "Launch"),
         "exit" => (1007, 1, 2, "Terminate"),
         "alert" => (2004, 2, 1, "Create"),
+        "security" if v.get("target").is_some() => (1007, 1, 4, "Inject"),
+        "security" => (1007, 1, 99, "Other"),
         _ if denied => (4001, 4, 5, "Refuse"),
         _ if s(v, "hook") == Some("listen") => (4001, 4, 7, "Listen"),
         _ if s(v, "remote").is_none() => (4001, 4, 99, "Other"),
@@ -502,7 +524,7 @@ pub fn ocsf(v: &Value) -> Value {
         net.insert("connection_info".into(), Value::Object(conn));
     }
     match kind {
-        "exec" | "exit" => {
+        "exec" | "exit" | "security" => {
             put(&mut m, "process", process);
             put(&mut m, "actor.user", user);
             put(&mut m, "status_id", 1);
@@ -602,6 +624,10 @@ pub fn cef(v: &Value) -> String {
                 .or(s(v, "modbus_status"))
                 .unwrap_or("frame");
             (format!("ot:modbus:{f}"), format!("modbus {f} {what}"))
+        }
+        "security" => {
+            let action = s(v, "action").unwrap_or("security");
+            (format!("sec:{action}"), format!("process {action}"))
         }
         k => (format!("proc:{k}"), format!("process {k}")),
     };

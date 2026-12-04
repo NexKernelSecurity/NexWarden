@@ -125,6 +125,18 @@ pub fn render(s: &Sources) -> String {
         m.channel_dropped.load(Relaxed),
     );
     o.one(
+        "nexwarden_events_sampled_total",
+        "counter",
+        "Routine events left out of the output by [limits] events_per_second.",
+        m.events_sampled.load(Relaxed),
+    );
+    o.one(
+        "nexwarden_tamper_detected_total",
+        "counter",
+        "Self-check failures: kernel hooks, pins or maps changed by someone else.",
+        m.tamper_detected.load(Relaxed),
+    );
+    o.one(
         "nexwarden_pipeline_queue_depth",
         "gauge",
         "Events waiting between the ring buffer reader and the pipeline.",

@@ -5,6 +5,7 @@
 //! `<state_dir>/policies`:
 //!
 //! - `<n>.yaml`: the policy as applied (one file, includes resolved),
+//! - `<n>.yaml.minisig`: its signature, when it was applied signed,
 //! - `<n>.json`: who applied it, when, from where,
 //! - `current`: the version in use.
 //!
@@ -21,6 +22,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+use nexwarden_policy::sign::signature_path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -132,9 +134,15 @@ impl Versions {
             .collect()
     }
 
-    /// Stores a new version and makes it current. Returns it and the previous
-    /// current version (to restore if installing it fails).
-    pub fn add(&self, yaml: &str, mut meta: Meta) -> anyhow::Result<(Meta, Option<u64>)> {
+    /// Stores a new version (with its minisign signature, if any) and makes it
+    /// current. Returns it and the previous current version (to restore if
+    /// installing it fails).
+    pub fn add(
+        &self,
+        yaml: &str,
+        signature: Option<&str>,
+        mut meta: Meta,
+    ) -> anyhow::Result<(Meta, Option<u64>)> {
         let _g = self.guard()?;
         let prev = self.current();
         let next = self
@@ -150,6 +158,13 @@ impl Versions {
             .map(|b| format!("{b:02x}"))
             .collect();
         write_atomic(&self.yaml(next), yaml.as_bytes())?;
+        let sig = signature_path(&self.yaml(next));
+        match signature {
+            Some(text) => write_atomic(&sig, text.as_bytes())?,
+            None => {
+                let _ = std::fs::remove_file(&sig); // left by a removed version
+            }
+        }
         write_atomic(&self.meta_path(next), &serde_json::to_vec_pretty(&meta)?)?;
         write_atomic(&self.dir.join("current"), next.to_string().as_bytes())?;
         self.prune(next);
@@ -179,7 +194,11 @@ impl Versions {
         if self.current() == Some(v) {
             bail!("version {v} is in use");
         }
-        for p in [self.yaml(v), self.meta_path(v)] {
+        for p in [
+            self.yaml(v),
+            signature_path(&self.yaml(v)),
+            self.meta_path(v),
+        ] {
             match std::fs::remove_file(&p) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -212,6 +231,7 @@ impl Versions {
         let excess = all.len().saturating_sub(KEEP);
         for v in all.iter().filter(|v| **v != current).take(excess) {
             let _ = std::fs::remove_file(self.yaml(*v));
+            let _ = std::fs::remove_file(signature_path(&self.yaml(*v)));
             let _ = std::fs::remove_file(self.meta_path(*v));
         }
     }
@@ -234,12 +254,13 @@ mod tests {
         let s = Versions::open(d.path()).unwrap();
         assert_eq!((s.current(), s.current_path()), (None, None));
         assert!(s.rollback_target(None).is_err());
-        let (m, prev) = s.add("a", meta("p1")).unwrap();
+        let (m, prev) = s.add("a", None, meta("p1")).unwrap();
         assert_eq!((m.version, prev), (1, None));
         assert_eq!(m.sha256.len(), 64);
         assert!(s.rollback_target(None).is_err(), "nothing older");
         for i in 2..=12 {
-            s.add(&format!("v{i}"), meta(&format!("p{i}"))).unwrap();
+            s.add(&format!("v{i}"), None, meta(&format!("p{i}")))
+                .unwrap();
         }
         let list = s.list();
         assert_eq!(list.len(), KEEP);
@@ -254,7 +275,7 @@ mod tests {
             "v5"
         );
         // A new version after a rollback gets the next number, not 6.
-        assert_eq!(s.add("x", meta("x")).unwrap().0.version, 13);
+        assert_eq!(s.add("x", None, meta("x")).unwrap().0.version, 13);
         assert!(s.set_current(Some(99)).is_err());
         s.set_current(None).unwrap();
         assert_eq!(s.current(), None);
@@ -265,7 +286,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Versions::open(d.path()).unwrap();
         for i in 1..=KEEP {
-            s.add("n", meta(&format!("p{i}"))).unwrap();
+            s.add("n", None, meta(&format!("p{i}"))).unwrap();
         }
         s.set_current(Some(1)).unwrap();
         for v in [11, 12] {

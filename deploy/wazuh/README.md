@@ -59,6 +59,11 @@ It must decode as `nexwarden` and match rule 100714.
 | 100713 | 8 | `new_listener` |
 | 100714 | 8 | `raw_socket` |
 | 100715 | 14 | `threat_intel` |
+| 100716 | 12 | `deleted_exe_network` |
+| 100717 | 12 | `ptrace_network_identity` |
+| 100718 | 8 | `io_uring_network` |
+| 100719 | 15 | `tamper` |
+| 100730 | 3 | Security event (ptrace, process_vm_writev, io_uring, BPF LSM denial). |
 
 IDs 100700-100799 are reserved for NexWarden; change them if they collide with
 local rules.

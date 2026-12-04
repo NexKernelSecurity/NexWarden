@@ -18,9 +18,10 @@ pub mod load;
 pub mod model;
 pub mod net;
 pub mod observed;
+pub mod sign;
 
 pub use identity::ProcessIdentity;
-pub use load::{Policy, from_str, load};
+pub use load::{Policy, from_str, load, load_signed};
 
 /// JSON Schema of a policy file.
 pub fn policy_schema() -> serde_json::Value {

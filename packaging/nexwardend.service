@@ -20,6 +20,7 @@ TimeoutStopSec=30
 # the nexwarden group (packaging/nexwarden.sysusers.conf).
 User=root
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_RAW CAP_CHOWN
+AmbientCapabilities=
 NoNewPrivileges=yes
 # Only needed on kernels < 5.11 (BPF memory charged to RLIMIT_MEMLOCK); harmless later.
 LimitMEMLOCK=infinity
@@ -35,8 +36,11 @@ LogsDirectoryMode=0750
 ConfigurationDirectory=nexwarden
 UMask=0077
 
+# Writable: the state, runtime and log directories above, and bpffs (pinned maps and
+# links; also the only path the BPF LSM guard protects).
 ProtectSystem=strict
 ReadWritePaths=/sys/fs/bpf
+# read-only, not yes: binaries under /home must stay hashable for process identity.
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes
@@ -44,6 +48,13 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
+# Not ProtectKernelTunables: it makes all of /sys read-only, bpffs included, and
+# ReadWritePaths does not reopen it (pinning fails with EROFS).
+ProtectControlGroups=yes
+PrivateIPC=yes
+RemoveIPC=yes
+KeyringMode=private
+DevicePolicy=closed
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -53,6 +64,18 @@ MemoryDenyWriteExecute=yes
 # AF_PACKET: learning DNS answers (dns.sniff).
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET
 SystemCallArchitectures=native
+# bpf and perf_event_open (tracepoint attach) are outside @system-service.
+SystemCallFilter=@system-service bpf perf_event_open
+SystemCallFilter=~@mount @swap @reboot @raw-io @module @obsolete @cpu-emulation
+SystemCallErrorNumber=EPERM
+
+# Resource limits (docs/THREAT-MODEL.md, "Resource limits"). Past MemoryMax the kernel
+# kills the agent: with on_exit = "detach" its programs go with it (fail open).
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+CPUWeight=50
+TasksMax=512
 
 [Install]
 WantedBy=multi-user.target

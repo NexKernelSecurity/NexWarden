@@ -60,6 +60,9 @@ pub mod maps {
     }
     /// LRU `socket cookie -> ModbusFlow`: inspected Modbus/TCP connections.
     pub const MODBUS_FLOWS: &str = "MODBUS_FLOWS";
+    /// `object id -> 1`: the agent's own maps, programs and links, which the BPF LSM
+    /// guard keeps other processes from opening (keys from [`protected_key`](super::protected_key)).
+    pub const PROTECTED: &str = "PROTECTED";
 }
 
 /// Default ring buffer size (bytes). Userspace may override at load time.
@@ -95,7 +98,78 @@ pub mod kind {
     pub const CONNECT: u32 = 3;
     /// [`ModbusEvent`](super::ModbusEvent).
     pub const MODBUS: u32 = 4;
+    /// [`SecurityEvent`](super::SecurityEvent).
+    pub const SECURITY: u32 = 5;
 }
+
+/// What a [`SecurityEvent`] reports.
+pub mod security {
+    /// `ptrace(PTRACE_ATTACH)`: `target` is the traced pid.
+    pub const PTRACE_ATTACH: u8 = 1;
+    /// `ptrace(PTRACE_SEIZE)`: `target` is the traced pid.
+    pub const PTRACE_SEIZE: u8 = 2;
+    /// `process_vm_writev`: writes into `target`'s memory without ptrace.
+    pub const VM_WRITEV: u8 = 3;
+    /// A network io_uring operation (`op`: the opcode), first one per process and opcode.
+    pub const IO_URING: u8 = 4;
+    /// The BPF LSM guard refused a `bpf()` command (`op`) on one of the agent's objects.
+    pub const BPF_DENIED: u8 = 5;
+
+    /// `ptrace` requests reported.
+    pub mod ptrace {
+        /// `PTRACE_ATTACH`.
+        pub const ATTACH: u64 = 16;
+        /// `PTRACE_SEIZE`.
+        pub const SEIZE: u64 = 0x4206;
+    }
+
+    /// io_uring opcodes that create, connect or send on sockets.
+    pub mod uring {
+        /// `IORING_OP_SENDMSG`.
+        pub const SENDMSG: u8 = 9;
+        /// `IORING_OP_ACCEPT`.
+        pub const ACCEPT: u8 = 13;
+        /// `IORING_OP_CONNECT`.
+        pub const CONNECT: u8 = 16;
+        /// `IORING_OP_SEND`.
+        pub const SEND: u8 = 26;
+        /// `IORING_OP_SOCKET` (5.19).
+        pub const SOCKET: u8 = 45;
+        /// `IORING_OP_SEND_ZC` (6.0).
+        pub const SEND_ZC: u8 = 47;
+        /// `IORING_OP_SENDMSG_ZC` (6.1).
+        pub const SENDMSG_ZC: u8 = 48;
+
+        /// The opcode creates, connects or sends on a socket.
+        pub const fn is_network(op: u8) -> bool {
+            matches!(
+                op,
+                SENDMSG | ACCEPT | CONNECT | SEND | SOCKET | SEND_ZC | SENDMSG_ZC
+            )
+        }
+    }
+
+    /// `bpf()` commands the LSM guard checks (UAPI `enum bpf_cmd`).
+    pub mod bpf_cmd {
+        /// `BPF_OBJ_GET`: open a pinned object by path.
+        pub const OBJ_GET: i32 = 7;
+        /// `BPF_PROG_GET_FD_BY_ID`.
+        pub const PROG_GET_FD_BY_ID: i32 = 13;
+        /// `BPF_MAP_GET_FD_BY_ID`.
+        pub const MAP_GET_FD_BY_ID: i32 = 14;
+        /// `BPF_LINK_GET_FD_BY_ID`.
+        pub const LINK_GET_FD_BY_ID: i32 = 30;
+    }
+}
+
+/// Key of [`maps::PROTECTED`]: the object kind (the `GET_FD_BY_ID` command that
+/// opens it) in the high half, its id in the low half.
+pub const fn protected_key(cmd: i32, id: u32) -> u64 {
+    ((cmd as u64) << 32) | id as u64
+}
+
+/// Length of the pin path prefix the LSM guard compares (`BPF_OBJ_GET`).
+pub const PIN_PREFIX_LEN: usize = 64;
 
 /// Which hook produced a [`ConnectEvent`].
 pub mod hook {
@@ -673,6 +747,28 @@ pub struct ModbusEvent {
     pub comm: [u8; COMM_LEN],
 }
 
+/// A security-relevant action of a process (see [`security`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SecurityEvent {
+    /// `kind::SECURITY`; `tgid` is the acting process.
+    pub hdr: EventHeader,
+    /// Identity of the acting process, 0 when unknown.
+    pub identity_id: u64,
+    /// Target pid (ptrace, process_vm_writev), else 0.
+    pub target: u32,
+    /// Real uid of the acting process.
+    pub uid: u32,
+    /// One of [`security`].
+    pub what: u8,
+    /// io_uring opcode or `bpf()` command (low byte), else 0.
+    pub op: u8,
+    /// Explicit padding.
+    pub _pad: [u8; 6],
+    /// Command name of the acting process.
+    pub comm: [u8; COMM_LEN],
+}
+
 /// Modbus/TCP parsing and decisions, shared by the kernel inspector, the fuzz
 /// target and the tests.
 ///
@@ -970,6 +1066,19 @@ mod tests {
         assert_eq!(offset_of!(ModbusEvent, local_port), 48);
         assert_eq!(offset_of!(ModbusEvent, local_addr), 56);
         assert_eq!(offset_of!(ModbusEvent, comm), 88);
+        assert_eq!(
+            (size_of::<SecurityEvent>(), align_of::<SecurityEvent>()),
+            (56, 8)
+        );
+        assert_eq!(offset_of!(SecurityEvent, target), 24);
+        assert_eq!(offset_of!(SecurityEvent, what), 32);
+        assert_eq!(offset_of!(SecurityEvent, comm), 40);
+        assert_eq!(
+            protected_key(security::bpf_cmd::MAP_GET_FD_BY_ID, 7),
+            (14 << 32) | 7
+        );
+        assert!(security::uring::is_network(security::uring::CONNECT));
+        assert!(!security::uring::is_network(22)); // IORING_OP_READ
     }
 
     // ------------------------------------------------------------------ guards

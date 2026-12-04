@@ -54,7 +54,7 @@ Every mutating call is appended to `<state_dir>/audit.log` (one JSON object per 
 | 1 | Any other error (including "not found", such as an unknown identity). |
 | 2 | Bad command line. |
 | 3 | `nexwardend` is not reachable (not running, or no socket). |
-| 4 | Permission denied: by the socket's permissions, or by the agent (mutating calls need root). |
+| 4 | Permission denied: by the socket's permissions, or by the agent (mutating calls need root; with `policy.trusted_keys`, `policy apply` needs a valid signature). |
 | 5 | Invalid policy or argument (the message carries `file:line:column`). |
 | 6 | The command worked and found something: `policy diff` would block traffic, `policy lint` found warnings, `doctor` found a failing check, `mode enforce --dry-run` would block traffic. |
 

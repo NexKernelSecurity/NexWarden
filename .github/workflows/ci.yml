@@ -95,7 +95,9 @@ jobs:
   fuzz:
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      AYA_BUILD_SKIP: "1"   # the targets never load the eBPF object
     steps:
       - uses: actions/checkout@v5
       - name: Toolchains
@@ -105,3 +107,16 @@ jobs:
           echo "NIGHTLY=$nightly" >> "$GITHUB_ENV"
       - run: cargo install cargo-fuzz --locked
       - run: cd fuzz && cargo "+$NIGHTLY" fuzz run mbap -- -max_total_time=60 -max_len=512
+      - name: Seed corpora
+        run: |
+          mkdir -p fuzz/corpus/policy fuzz/corpus/config
+          for f in $(find policies nexwarden-policy/testdata -name '*.yaml'); do cp "$f" "fuzz/corpus/policy/$(echo "$f" | tr / _)"; done
+          awk '/^```toml/{f=1;next}/^```/{if(f){exit}}f' docs/CONFIG.md > fuzz/corpus/config/full.toml
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run policy -- -max_total_time=120 -max_len=4096
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run event -- -max_total_time=60
+      - run: cd fuzz && cargo "+$NIGHTLY" fuzz run config -- -max_total_time=120 -max_len=4096
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/

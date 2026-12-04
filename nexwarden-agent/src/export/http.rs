@@ -45,14 +45,27 @@ fn status_error(status: StatusCode, body: &str) -> SendError {
     }
 }
 
+/// Largest response body read from a sink: a compromised or broken endpoint must
+/// not make the agent buffer without bound.
+pub(crate) const MAX_RESPONSE: usize = 8 << 20;
+
 /// Sends a request; returns the response body of a 2xx.
 async fn send(req: RequestBuilder) -> Result<String, SendError> {
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| SendError::Retry(error_chain(&e)))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.unwrap_or(None) {
+        if body.len() + chunk.len() > MAX_RESPONSE {
+            return Err(SendError::Retry(format!(
+                "response larger than {MAX_RESPONSE} bytes (HTTP {status})"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
     if status.is_success() {
         Ok(body)
     } else {

@@ -23,12 +23,25 @@ So the runtime set is `CAP_BPF`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. The
 - **`CAP_DAC_OVERRIDE`** isn't needed: everything the agent writes (`/var/lib/nexwarden`, `/sys/fs/bpf/nexwarden`) is owned by uid 0.
 - **Other network capabilities** aren't needed: the agent only makes plain DNS queries to the configured nameservers (to resolve `dns:` rule names) and listens on a local unix socket for the CLI.
 
+The optional BPF LSM guard (`tamper.lsm_guard`) needs no extra capability:
+loading an LSM program needs `CAP_BPF` and `CAP_PERFMON`, and it is attached
+before `CAP_PERFMON` is dropped. It also needs a kernel with `CONFIG_BPF_LSM`
+booted with `bpf` in `lsm=`, and the host PID namespace (it exempts the agent by
+host pid). While it is attached, other processes, root included, cannot open the
+agent's maps, programs, links or pins: tools such as `bpftool map dump pinned
+/sys/fs/bpf/nexwarden/...` are denied (and reported as tampering).
+
 ## systemd unit
 
 `packaging/nexwardend.service` sets:
-- `CapabilityBoundingSet` to exactly the six capabilities above, with `NoNewPrivileges=yes`.
-- `ProtectSystem=strict`, with writes allowed only to `/sys/fs/bpf` and the `StateDirectory`.
+- `CapabilityBoundingSet` to exactly the seven capabilities above, an empty `AmbientCapabilities`, and `NoNewPrivileges=yes`.
+- `ProtectSystem=strict`, with writes allowed only to `/sys/fs/bpf` and the state, runtime and logs directories; `ProtectHome=read-only` (binaries under `/home` stay hashable).
+- `SystemCallFilter=@system-service bpf perf_event_open` minus `@mount @swap @reboot @raw-io @module @obsolete @cpu-emulation`, failing with `EPERM`.
+- `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `PrivateDevices`, `PrivateIPC`, `PrivateTmp`, `MemoryDenyWriteExecute` and related sandboxing.
+- Resource limits: `MemoryHigh=384M`, `MemoryMax=512M`, `CPUQuota=100%`, `TasksMax=512`.
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET`: sd_notify and the CLI socket, DNS lookups for `dns:` rules, and the DNS sniffer.
+
+`systemd-analyze security nexwardend` rates it 3.5 (OK); the remaining exposure is explained in docs/THREAT-MODEL.md.
 - `RuntimeDirectory=nexwarden` (mode 0700), holding the CLI socket (mode 0600).
 - `Type=notify` with `WatchdogSec=30`.
 

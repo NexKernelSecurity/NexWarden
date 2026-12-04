@@ -6,6 +6,17 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- Hardening (docs/THREAT-MODEL.md, SECURITY.md):
+  - **Threat model** (STRIDE) for a local attacker with and without root, malicious policies, a compromised SIEM endpoint, event floods and evasion techniques, each marked prevented, detected or out of scope.
+  - **Identity:** the kernel IDENTITY map is only written for processes whose binary was hashed, never from `comm` or path alone. Network events carry the flags `exe_deleted` and `memfd_exe`; new alert `deleted_exe_network`.
+  - **Security events** (`event = "security"`, exported by default): ptrace attach/seize and `process_vm_writev` (new tracepoint programs), with a `ptrace_network_identity` alert when the target's identity has network permissions; io_uring network operations (`io_uring_submit_req`/`_sqe` tracepoint; the cgroup hooks still enforce them) with an `io_uring_network` alert.
+  - **Tamper detection** (`[tamper]`): a heartbeat through the socket hooks detects detached programs; pinned maps and links are checked against the ids the agent pinned; MODE, the active policy bank and IDENTITY are compared with what the agent wrote. Optional **BPF LSM guard** (`tamper.lsm_guard`, needs `lsm=...,bpf`) denies other processes access to the agent's maps, programs, links and pins. Every finding is logged at error level, counted (`nexwarden_tamper_detected_total`) and raised as a critical `tamper` alert (Wazuh rule 100719).
+  - **Signed policies:** with `policy.trusted_keys` (minisign Ed25519 public keys), `policy.path`, its includes and `nexwarden policy apply` need a valid `<file>.minisig`; unsigned policies are rejected and audited. Signatures are stored with policy versions and re-verified on reload and rollback. API: `ApplyPolicyRequest.signature`.
+  - **Event storms:** `[limits] events_per_second` (default 5000) caps routine events written per second; the rest are counted (`nexwarden_events_sampled_total`) and summarized in a warning, never silently dropped. Decisions, alerts and security events are never sampled.
+  - **Systemd:** `SystemCallFilter`, `ProtectControlGroups`, `PrivateIPC`, `RemoveIPC`, `KeyringMode=private`, `DevicePolicy=closed`, empty `AmbientCapabilities`, `MemoryHigh`/`MemoryMax`, `CPUQuota`, `TasksMax`. `systemd-analyze security` exposure 4.9 → 3.5; vm-test prints it.
+  - **Fuzzing:** cargo-fuzz targets for the policy parser (with lint and compile), the kernel event decoder and the config parser, run in CI (10-minute local runs: no crashes in 208k policy, 29.5M event and 157k config executions). `nexwarden-agent` is now a library plus the `nexwardend` binary so the fuzz targets can reach its parsers.
+  - **SECURITY.md:** supported versions, private reporting, response times and disclosure policy.
+
 - OT/ICS protection (docs/OT-SAFETY.md):
   - **OT rule packs** in `policies/packs/ot/` for Modbus/TCP, DNP3, S7comm, OPC UA, EtherNet/IP (CIP), BACnet/IP, IEC 60870-5-104 and MQTT. Each defines a **guard**: only permissions that name the protocol's port open it, so only the processes a rule names may talk the protocol, and only to that rule's addresses. Guards also apply to unknown and uncovered processes, whatever `defaultAction` says. New policy keys `guards` and `enforceGuards`; a guard is audit-only (flag `ot_guard`) unless the policy lists it in `enforceGuards`, and blocks only in enforce mode.
   - **Modbus/TCP function-code allow-lists:** `modbus: { functions: [...] }` on permissions to the inspected port (default read-only 1-4). Two `cgroup_skb` programs parse the MBAP header and function code of every request on tracked connections (up to 8 frames per segment, frame boundaries tracked by TCP sequence number) and drop disallowed requests when enforced. New `modbus` event with unit id, function code, transaction, status and exception code; verifier-bounded parser shared with userspace in `nexwarden_common::modbus`.
@@ -32,6 +43,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Changed
 
+- Event schema 1.2: `security` event, `exe_deleted`/`memfd_exe` flags, four new alert rules (a minor bump: fields added). Sinks receive `security` events by default.
+- Export sinks read at most 8 MiB of a response body.
+- `AYA_BUILD_SKIP=1` now leaves an empty placeholder eBPF object, so the agent crate compiles without bpf-linker.
 - The JSON-lines API socket is replaced by the gRPC API. `policy diff` now exits 6 (not 2) when something would be blocked: 2 is reserved for usage errors.
 - `nw_fork` finds `sched_process_fork` `child_pid` in the running kernel's format file at load time, so the agent also starts on kernels where the comm fields became `__data_loc` strings (it refused to start there); the child's comm is taken from the parent.
 

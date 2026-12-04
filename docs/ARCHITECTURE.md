@@ -60,6 +60,12 @@ flowchart LR
 | `nw_inet_state` | tracepoint `sock/inet_sock_set_state` | no | Connect (`hook=inet_accept`; `hook=listen` with the listening address on CLOSE → LISTEN) |
 | `nw_modbus_out` | `cgroup_skb/egress` | yes (drops the segment) | Modbus (requests on tracked connections to the inspected port) |
 | `nw_modbus_in` | `cgroup_skb/ingress` | no | Modbus (exception responses) |
+| `nw_ptrace` | tracepoint `syscalls/sys_enter_ptrace`, attach and seize only (optional) | no | Security (`ptrace_attach`, `ptrace_seize`, with the target pid) |
+| `nw_vm_writev` | tracepoint `syscalls/sys_enter_process_vm_writev` (optional) | no | Security (`process_vm_writev`) |
+| `nw_io_uring` | tracepoint `io_uring/io_uring_submit_req` (5.18+) or `io_uring_submit_sqe`, network opcodes only, first per (process, opcode) (optional) | no (the cgroup hooks still decide the connection) | Security (`io_uring`) |
+| `nw_bpf_guard` | BPF LSM `bpf` hook (only with `tamper.lsm_guard` and `lsm=...,bpf`) | yes (EPERM on another process's `BPF_*_GET_FD_BY_ID`/`BPF_OBJ_GET` for the agent's objects) | Security (`bpf_denied`) |
+
+Self-protection (heartbeat, pin and map checks, the LSM guard) is described in docs/THREAT-MODEL.md.
 
 The cgroup programs attach to `/sys/fs/cgroup` (the cgroup v2 root) through BPF links, so they cover every process on the host, containers included, and coexist with programs others attach (systemd, container runtimes).
 
@@ -83,6 +89,8 @@ Inbound attribution: the SYN_RECV → ESTABLISHED transition runs in softirq con
 | `MODBUS_0`, `MODBUS_1` | LPM tries, 16 Ki each | `ModbusKey { identity, server address }` → `ModbusAllow` (256-bit function-code set) | userspace (inactive bank only) |
 | `MODBUS_FLOWS` | LRU hash, 16 Ki | socket cookie → `ModbusFlow` (identity, process, next expected frame sequence number, state) | kernel (`connect4/6` adds, `cgroup_skb` updates) |
 | `MODBUS_SEEN` | LRU hash, 16 Ki | (cookie, frame kind) → last report time (event deduplication) | kernel |
+| `PROTECTED` | hash, 128 | (bpf command, object id) → 1: what the LSM guard denies to other processes | userspace (once, before the guard attaches) |
+| `URING_SEEN` | LRU hash, 4 Ki | tgid << 8 \| opcode → 1 (io_uring event deduplication) | kernel |
 
 All shared types live in `nexwarden-common` with size, alignment and offset asserts.
 
@@ -213,7 +221,7 @@ See docs/EXPORT.md. `export/` holds one module per destination behind the `Sink`
 These sit between "every connection attributed" and what the current hooks can see:
 
 - **Pre-existing state:** sockets connected, listeners opened and processes started before the agent loads produce no events (listeners show `no_process`; processes have no exe or ppid in the kernel table). Seeding from `/proc` at startup is future work.
-- **Bypasses:** raw and AF_PACKET sockets bypass connect/sendmsg. They're flagged `raw_socket` at creation, not enforced.
+- **Bypasses:** raw and AF_PACKET sockets bypass connect/sendmsg. They're flagged `raw_socket` at creation, not enforced. Code injected into an allowed process keeps its identity; ptrace and `process_vm_writev` are reported, `/proc/<pid>/mem` writes and library preloading are not (docs/THREAT-MODEL.md).
 - **Inbound enforcement:** inbound is observe-only (tracepoint). Enforcing it needs cgroup_skb ingress or sock_ops.
 - **No process to attribute:** kernel-originated traffic (NFS, in-kernel WireGuard, kernel threads) has no process and no hook here.
 - **Threads:** the fork tracepoint can't tell threads from processes, so threads get tid-keyed entries that are removed when the thread exits. If the leader exits while other threads live, the process entry goes away early.

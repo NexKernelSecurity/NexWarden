@@ -145,7 +145,7 @@ impl Engine {
             self.cache.clear_resolved();
         }
         let path = self.path.display().to_string();
-        match load(&self.path) {
+        match load::load_signed(&self.path, &cfg.policy.keys()) {
             Ok(p) => {
                 for f in lint(&p) {
                     match f.level {
@@ -201,6 +201,17 @@ impl Engine {
                 .iter()
                 .any(|r| selector_matches(&r.selector, identity))
         })
+    }
+
+    /// The policy grants identity `id` some network access (an allow or audit rule
+    /// with permissions selects it).
+    pub fn grants_network(&self, id: u64) -> bool {
+        let (Some(p), Some(identity)) = (&self.policy, self.known.get(&id)) else {
+            return false;
+        };
+        p.rules
+            .iter()
+            .any(|r| !r.network.is_empty() && selector_matches(&r.selector, identity))
     }
 
     /// Name of the policy guard covering (IP protocol, server port), if any.

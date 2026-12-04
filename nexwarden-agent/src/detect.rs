@@ -8,9 +8,13 @@
 //! |---|---|
 //! | `server_first_outbound` | a server binary (nginx, sshd, postgres...) connects to a destination it never connected to before |
 //! | `temp_exe_network` | a binary running from /tmp, /var/tmp, /dev/shm or a memfd uses the network |
+//! | `deleted_exe_network` | a process whose binary was deleted or replaced after exec uses the network |
 //! | `new_listener` | a TCP port starts listening that this identity never listened on before |
 //! | `raw_socket` | a raw or packet socket is opened by a binary not on the allow list |
 //! | `threat_intel` | the peer is in the threat-intel feed |
+//! | `ptrace_network_identity` | a process ptrace-attaches to, or writes the memory of, a process whose identity the policy grants network access |
+//! | `io_uring_network` | a process submits network operations (connect, accept, socket, send) through io_uring |
+//! | `tamper` | the agent's kernel programs, pins or maps were changed by someone else |
 
 use std::{
     hash::{Hash, Hasher as _},
@@ -31,6 +35,10 @@ pub const RULES: &[&str] = &[
     "new_listener",
     "raw_socket",
     "threat_intel",
+    "deleted_exe_network",
+    "ptrace_network_identity",
+    "io_uring_network",
+    "tamper",
 ];
 
 /// Feed lines kept at most.
@@ -64,6 +72,8 @@ pub struct Facts<'a> {
     pub flags: u16,
     /// Executable path, if known.
     pub exe: Option<&'a str>,
+    /// The executable was deleted or replaced after exec (memfds count as deleted).
+    pub exe_deleted: bool,
     /// Command name.
     pub comm: &'a str,
     /// Identity id (0 unknown).
@@ -198,7 +208,8 @@ impl Detector {
         }
     }
 
-    fn on(&self, rule: &str) -> bool {
+    /// The rule runs (alerts on, rule not disabled).
+    pub fn on(&self, rule: &str) -> bool {
         self.cfg.enabled && !self.cfg.disabled_rules.iter().any(|r| r == rule)
     }
 
@@ -315,6 +326,22 @@ impl Detector {
                 None,
             );
         }
+        if self.on("deleted_exe_network")
+            && network
+            && f.exe_deleted
+            && let Some(exe) = f.exe
+            && !exe.starts_with("/memfd:")
+        {
+            hit(
+                "deleted_exe_network",
+                "high",
+                String::new(),
+                format!(
+                    "{exe} uses the network, but its binary was deleted or replaced after it started"
+                ),
+                None,
+            );
+        }
         if f.new_listener && self.wants_listener_novelty(f) {
             hit(
                 "new_listener",
@@ -354,23 +381,46 @@ impl Detector {
                 Some(ip.to_string()),
             );
         }
-        let window = self.cfg.suppress_secs.saturating_mul(1000);
         hits.into_iter()
-            .filter(|(key, h)| {
-                let mut s = std::hash::DefaultHasher::new();
-                (h.rule, f.identity, f.exe.unwrap_or(f.comm), key).hash(&mut s);
-                let k = s.finish();
-                let fresh = self
-                    .suppressed
-                    .get(&k)
-                    .is_none_or(|&last| now_ms.saturating_sub(last) >= window);
-                if fresh {
-                    self.suppressed.insert(k, now_ms);
-                }
-                fresh
-            })
+            .filter(|(key, h)| self.fresh(h.rule, f.identity, f.exe.unwrap_or(f.comm), key, now_ms))
             .map(|(_, h)| h)
             .collect()
+    }
+
+    /// The same alert (rule, identity, process, key) fires at most once per
+    /// `suppress_secs`.
+    fn fresh(&mut self, rule: &str, identity: u64, who: &str, key: &str, now_ms: u64) -> bool {
+        let window = self.cfg.suppress_secs.saturating_mul(1000);
+        let mut s = std::hash::DefaultHasher::new();
+        (rule, identity, who, key).hash(&mut s);
+        let k = s.finish();
+        let fresh = self
+            .suppressed
+            .get(&k)
+            .is_none_or(|&last| now_ms.saturating_sub(last) >= window);
+        if fresh {
+            self.suppressed.insert(k, now_ms);
+        }
+        fresh
+    }
+
+    /// A rule fired outside the network checks (security events, self-checks),
+    /// with the same on/off switch and suppression as [`check`](Self::check).
+    pub fn raise(
+        &mut self,
+        rule: &'static str,
+        severity: &'static str,
+        who: (u64, &str),
+        key: &str,
+        summary: String,
+        now_ms: u64,
+    ) -> Option<Hit> {
+        (self.on(rule) && self.fresh(rule, who.0, who.1, key, now_ms)).then_some(Hit {
+            rule,
+            severity,
+            summary,
+            indicator: None,
+        })
     }
 }
 
@@ -466,6 +516,44 @@ mod tests {
         let mut f = connect("/tmp/y", "1.1.1.1", 53);
         f.hook = hook::RECVMSG4;
         assert!(d.check(&f, 0).is_empty());
+    }
+
+    #[test]
+    fn raised_alerts_are_suppressed_and_can_be_disabled() {
+        let mut d = Detector::new(&config::Alerts::default());
+        let raise = |d: &mut Detector, now| {
+            d.raise(
+                "tamper",
+                "critical",
+                (0, "nexwardend"),
+                "MODE",
+                "x".into(),
+                now,
+            )
+        };
+        assert!(raise(&mut d, 0).is_some());
+        assert!(raise(&mut d, 1000).is_none(), "suppressed");
+        assert!(raise(&mut d, 3_600_000).is_some(), "window over");
+        let mut off = Detector::new(&config::Alerts {
+            disabled_rules: vec!["tamper".into()],
+            ..config::Alerts::default()
+        });
+        assert!(raise(&mut off, 0).is_none());
+    }
+
+    #[test]
+    fn deleted_binaries_using_the_network() {
+        let mut d = Detector::new(&config::Alerts::default());
+        let mut f = connect("/usr/sbin/sshd", "1.1.1.1", 443);
+        assert!(d.check(&f, 0).is_empty());
+        f.exe_deleted = true;
+        let h = d.check(&f, 0);
+        assert_eq!(rules(&h), ["deleted_exe_network"]);
+        assert!(h[0].summary.contains("/usr/sbin/sshd"), "{}", h[0].summary);
+        // A memfd is reported once, as a temporary binary.
+        let mut m = connect("/memfd:x", "1.1.1.1", 443);
+        m.exe_deleted = true;
+        assert_eq!(rules(&d.check(&m, 0)), ["temp_exe_network"]);
     }
 
     #[test]

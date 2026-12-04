@@ -106,4 +106,37 @@
     <mitre><id>T1071</id></mitre>
   </rule>
 
+  <rule id="100716" level="12">
+    <if_sid>100710</if_sid>
+    <field name="rule">^deleted_exe_network$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1070.004</id></mitre>
+  </rule>
+
+  <rule id="100717" level="12">
+    <if_sid>100710</if_sid>
+    <field name="rule">^ptrace_network_identity$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1055.008</id></mitre>
+  </rule>
+
+  <rule id="100718" level="8">
+    <if_sid>100710</if_sid>
+    <field name="rule">^io_uring_network$</field>
+    <description>NexWarden: $(summary)</description>
+  </rule>
+
+  <rule id="100719" level="15">
+    <if_sid>100710</if_sid>
+    <field name="rule">^tamper$</field>
+    <description>NexWarden tampering: $(summary)</description>
+    <mitre><id>T1562.001</id></mitre>
+  </rule>
+
+  <rule id="100730" level="3">
+    <if_sid>100700</if_sid>
+    <field name="event">^security$</field>
+    <description>NexWarden: $(action) by $(comm)</description>
+  </rule>
+
 </group>

@@ -14,27 +14,6 @@
 //! The main task owns signals (SIGHUP reload, SIGTERM/SIGINT shutdown), the systemd
 //! watchdog, periodic metrics and the kernel programs' lifetime.
 
-mod api;
-mod audit;
-mod cache;
-mod config;
-mod detect;
-mod dns;
-mod enrich;
-mod events;
-mod export;
-mod identity;
-mod kernel;
-mod metrics;
-mod ops;
-mod ot;
-mod pipeline;
-mod policy;
-mod prom;
-mod store;
-mod tracefs;
-mod versions;
-
 use std::{
     path::PathBuf,
     sync::{
@@ -51,6 +30,10 @@ use clap::Parser;
 use config::{Config, LogFormat, Mode, UnknownAction};
 use events::Event;
 use metrics::Metrics;
+use nexwarden_agent::{
+    api, audit, config, dns, enrich, events, export, kernel, metrics, ops, pipeline, policy, prom,
+    store, tamper, versions,
+};
 use tokio::{
     io::{Interest, unix::AsyncFd},
     signal::unix::{SignalKind, signal},
@@ -226,7 +209,10 @@ async fn run(
     let store = store::Store::open(&cfg.agent.state_dir)?;
     let (ids, flows, decisions) = store.counts()?;
     info!(state_dir = %cfg.agent.state_dir.display(), identities = ids, flows, decisions, "store opened");
-    let mut k = kernel::Kernel::load(&cfg)?;
+    let trusted = enrich::procfs::is_host_pid_ns(&cfg.enrich.host_root);
+    // Our own pid only means something to the kernel if /proc is the host's.
+    let agent_pid = trusted.then(std::process::id);
+    let mut k = kernel::Kernel::load(&cfg, agent_pid)?;
     k.pin_maps(&cfg.agent.pin_dir)?;
     k.attach(&cfg)?;
     // Bound before capabilities are dropped: giving it to the group needs CAP_CHOWN.
@@ -257,7 +243,6 @@ async fn run(
     let maps = kernel::AyaMaps::take(&mut k)?;
 
     let programs = k.attached();
-    let trusted = enrich::procfs::is_host_pid_ns(&cfg.enrich.host_root);
     if !trusted {
         warn!(host_root = %cfg.enrich.host_root.display(), "this procfs is not the host PID namespace: event pids would not match it, so /proc enrichment is off and records are partial");
     }
@@ -329,12 +314,13 @@ async fn run(
         tokio::spawn(prom::serve(l, sources));
     }
 
+    let heartbeat_port = tamper::heartbeat_port();
+    let tamper_every = Duration::from_secs(cfg.tamper.check_interval_secs.max(1));
+    let (tamper_tx, tamper_rx) = sync_channel::<String>(64);
     let pipeline = {
         let enricher = enrich::Enricher::new(&cfg.enrich, trusted);
         let out: Box<dyn std::io::Write + Send> =
             Box::new(std::io::LineWriter::new(std::io::stdout()));
-        // Our own pid only means something to the kernel if /proc is the host's.
-        let agent_pid = trusted.then(std::process::id);
         let mut p = pipeline::Pipeline::new(
             shared,
             enricher,
@@ -347,7 +333,11 @@ async fn run(
         .with_agent_pid(agent_pid)
         .with_dns(dns_rx)
         .with_api(cmd_rx, live_tx)
-        .with_export(exporter);
+        .with_export(exporter)
+        .with_tamper(
+            tamper::Heartbeat::new(heartbeat_port, tamper_every),
+            tamper_rx,
+        );
         let (hb, scan) = (Arc::clone(&heartbeat), cfg.enrich.startup_scan);
         std::thread::Builder::new()
             .name("pipeline".into())
@@ -381,6 +371,7 @@ async fn run(
     let mut metrics_tick = tokio::time::interval(metrics_every);
     metrics_tick.tick().await;
     let mut gauge_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tamper_tick = tokio::time::interval(tamper_every);
     loop {
         tokio::select! {
             r = tokio::signal::ctrl_c() => { r?; info!("SIGINT"); break; }
@@ -397,6 +388,12 @@ async fn run(
                 }
             }
             _ = gauge_tick.tick() => Metrics::set(&metrics.kernel_dropped, kernel_drops(&drops)),
+            _ = tamper_tick.tick(), if cfg.tamper.check_interval_secs > 0 => {
+                tamper::send_heartbeat(heartbeat_port);
+                for problem in k.check_pins() {
+                    let _ = tamper_tx.try_send(problem);
+                }
+            }
             _ = metrics_tick.tick() => {
                 Metrics::set(&metrics.kernel_dropped, kernel_drops(&drops));
                 if cfg.agent.metrics_interval_secs > 0 {

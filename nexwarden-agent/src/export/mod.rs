@@ -59,6 +59,9 @@ pub enum EventFilter {
     Alert,
     /// Every inspected Modbus/TCP frame (docs/EVENTS.md#modbus).
     Modbus,
+    /// ptrace, process_vm_writev, io_uring network operations and BPF LSM denials
+    /// (docs/EVENTS.md#security).
+    Security,
 }
 
 impl EventFilter {
@@ -70,6 +73,7 @@ impl EventFilter {
             Self::Decision => matches!(kind, "connect" | "modbus") && decision,
             Self::Alert => kind == "alert",
             Self::Modbus => kind == "modbus",
+            Self::Security => kind == "security",
         }
     }
 }

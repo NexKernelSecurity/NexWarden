@@ -869,13 +869,26 @@ async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
         }
         PolicyCmd::Apply { file, dry_run } => {
             let p = load_policy(&file)?;
-            let yaml = flatten(&p)?;
+            // Signed (`<file>.minisig` next to it): sent as is, since the signature
+            // covers the file's bytes; such a file cannot use `include:`.
+            let sig = nexwarden_policy::sign::signature_path(&file);
+            let (yaml, signature) = match std::fs::read_to_string(&sig) {
+                Ok(signature) => (std::fs::read_to_string(&file)?, signature),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (flatten(&p)?, String::new()),
+                Err(e) => {
+                    return Err(Fail::new(
+                        exit::ERROR,
+                        format!("reading {}: {e}", sig.display()),
+                    ));
+                }
+            };
             let r = client(socket)
                 .await?
                 .apply_policy(pb::ApplyPolicyRequest {
                     yaml,
                     source: file.display().to_string(),
                     dry_run,
+                    signature,
                 })
                 .await
                 .map_err(status)?

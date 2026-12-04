@@ -24,18 +24,19 @@ use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, bpf_sock, bpf_sock_addr},
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
-        bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns,
-        bpf_probe_read_kernel_str_bytes, bpf_skb_load_bytes,
+        bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes, bpf_skb_load_bytes,
     },
-    macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, map, tracepoint},
+    macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, lsm, map, tracepoint},
     maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
-    programs::{SkBuffContext, SockAddrContext, SockContext, TracePointContext},
+    programs::{LsmContext, SkBuffContext, SockAddrContext, SockContext, TracePointContext},
 };
 use nexwarden_common::{
     COMM_LEN, Config, ConnectEvent, DEFAULT_RINGBUF_BYTES, Decision, EventHeader, ExecEvent,
     ExitEvent, Flow, ListenerInfo, MODBUS_FULL_BITS, ModbusAllow, ModbusEvent, ModbusFlow,
-    ModbusKey, ModbusSettings, PATH_LEN, PolicyKey, ProcessInfo, decide, direction, family, flags,
-    hook, ipv4_mapped, kind, modbus, proto, verdict,
+    ModbusKey, ModbusSettings, PATH_LEN, PIN_PREFIX_LEN, PolicyKey, ProcessInfo, SecurityEvent,
+    decide, direction, family, flags, hook, ipv4_mapped, kind, modbus, protected_key, proto,
+    security, verdict,
 };
 
 // ---------------------------------------------------------------------------------- maps
@@ -1135,6 +1136,165 @@ fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
+}
+
+// ------------------------------------------------------------------- security events
+
+const PTRACE_REQUEST: usize = 16;
+const PTRACE_PID: usize = 24;
+const VM_WRITEV_PID: usize = 16;
+const EPERM: i32 = 1;
+
+/// Offset of `opcode` in the io_uring submit tracepoint (`io_uring_submit_sqe` on
+/// 5.15: 24, `io_uring_submit_req` from 5.19: 32). nexwardend writes the running
+/// kernel's offset before loading.
+#[unsafe(no_mangle)]
+static URING_OPCODE: u32 = 32;
+/// The agent's host tgid: the BPF LSM guard lets it open its own objects.
+#[unsafe(no_mangle)]
+static AGENT_TGID: u32 = 0;
+/// The agent's pin directory with a trailing `/`, NUL padded (BPF LSM guard).
+#[unsafe(no_mangle)]
+static PIN_PREFIX: [u8; PIN_PREFIX_LEN] = [0; PIN_PREFIX_LEN];
+
+/// The agent's own map, program and link ids (`protected_key`), written by userspace.
+#[map]
+static PROTECTED: HashMap<u64, u8> = HashMap::with_max_entries(128, 0);
+/// `tgid << 8 | opcode` of network io_uring operations already reported.
+#[map]
+static URING_SEEN: LruHashMap<u64, u8> = LruHashMap::with_max_entries(4096, 0);
+/// Scratch buffer for the path of a `BPF_OBJ_GET`.
+#[map]
+static PATH_SCRATCH: PerCpuArray<[u8; PIN_PREFIX_LEN]> = PerCpuArray::with_max_entries(1, 0);
+
+#[inline(always)]
+fn report_security(what: u8, op: u8, target: u32) {
+    let tgid = current_tgid();
+    let Some(mut entry) = EVENTS.reserve::<SecurityEvent>(0) else {
+        count_drop();
+        return;
+    };
+    entry.write(SecurityEvent {
+        hdr: header(kind::SECURITY, tgid),
+        identity_id: identity_of(tgid).unwrap_or(0),
+        target,
+        uid: bpf_get_current_uid_gid() as u32,
+        what,
+        op,
+        _pad: [0; 6],
+        comm: current_comm(),
+    });
+    entry.submit(0);
+}
+
+/// `ptrace(PTRACE_ATTACH | PTRACE_SEIZE, pid)`: the first step of injecting code into
+/// another process. Observe-only.
+#[tracepoint(category = "syscalls", name = "sys_enter_ptrace")]
+fn nw_ptrace(ctx: TracePointContext) -> u32 {
+    // SAFETY: offsets inside the record (layout verified by userspace).
+    let request: u64 = unsafe { ctx.read_at(PTRACE_REQUEST) }.unwrap_or(0);
+    let what = match request {
+        security::ptrace::ATTACH => security::PTRACE_ATTACH,
+        security::ptrace::SEIZE => security::PTRACE_SEIZE,
+        _ => return 0,
+    };
+    // SAFETY: as above.
+    let pid: u64 = unsafe { ctx.read_at(PTRACE_PID) }.unwrap_or(0);
+    report_security(what, 0, pid as u32);
+    0
+}
+
+/// `process_vm_writev(pid, ...)`: writes into another process without ptrace.
+#[tracepoint(category = "syscalls", name = "sys_enter_process_vm_writev")]
+fn nw_vm_writev(ctx: TracePointContext) -> u32 {
+    // SAFETY: offset inside the record (layout verified by userspace).
+    let pid: u64 = unsafe { ctx.read_at(VM_WRITEV_PID) }.unwrap_or(0);
+    report_security(security::VM_WRITEV, 0, pid as u32);
+    0
+}
+
+/// io_uring submissions: reports the first network operation of each opcode per
+/// process. (Connect and sendmsg submitted through io_uring still pass the cgroup
+/// hooks and are decided there; this makes the io_uring use itself visible.)
+#[tracepoint(category = "io_uring", name = "io_uring_submit_req")]
+fn nw_io_uring(ctx: TracePointContext) -> u32 {
+    // SAFETY: plain read of a load-time constant.
+    let off = unsafe { core::ptr::read_volatile(&URING_OPCODE) } as usize;
+    // SAFETY: offset inside the record (located in the format file by userspace).
+    let Ok(op) = (unsafe { ctx.read_at::<u8>(off) }) else {
+        return 0;
+    };
+    if !security::uring::is_network(op) {
+        return 0;
+    }
+    let key = (u64::from(current_tgid()) << 8) | u64::from(op);
+    if URING_SEEN.get_ptr(&key).is_some() {
+        return 0;
+    }
+    let _ = URING_SEEN.insert(&key, &1, 0);
+    report_security(security::IO_URING, op, 0);
+    0
+}
+
+/// BPF LSM `bpf` hook (needs `lsm=...,bpf`): other processes may not open the
+/// agent's maps, programs or links, by id or by pin path. Without an fd they can
+/// neither read, write, detach nor replace them.
+#[lsm(hook = "bpf")]
+fn nw_bpf_guard(ctx: LsmContext) -> i32 {
+    try_bpf_guard(&ctx).unwrap_or(0)
+}
+
+fn try_bpf_guard(ctx: &LsmContext) -> Result<i32, i64> {
+    // SAFETY: plain read of a load-time constant.
+    let agent = unsafe { core::ptr::read_volatile(&AGENT_TGID) };
+    if agent == 0 || current_tgid() == agent {
+        return Ok(0);
+    }
+    // Argument 0 of the hook is `int cmd`, argument 1 the kernel's copy of the UAPI
+    // `union bpf_attr`.
+    let cmd: i32 = ctx.arg(0);
+    let attr: *const u64 = ctx.arg(1);
+    use security::bpf_cmd::*;
+    let denied = match cmd {
+        PROG_GET_FD_BY_ID | MAP_GET_FD_BY_ID | LINK_GET_FD_BY_ID => {
+            // SAFETY: the id is the first u32 of the UAPI union for these commands.
+            let id = unsafe { bpf_probe_read_kernel(attr.cast::<u32>()) }.map_err(i64::from)?;
+            PROTECTED.get_ptr(&protected_key(cmd, id)).is_some()
+        }
+        OBJ_GET => {
+            // SAFETY: `pathname` (a user pointer) is the first u64 of the union.
+            let path = unsafe { bpf_probe_read_kernel(attr) }.map_err(i64::from)?;
+            let buf = PATH_SCRATCH.get_ptr_mut(0).ok_or(0)?;
+            // SAFETY: valid per-CPU map value pointer.
+            let buf = unsafe { &mut *buf };
+            // SAFETY: bounded read of a user string into our buffer.
+            let _ = unsafe { bpf_probe_read_user_str_bytes(path as *const u8, buf) }
+                .map_err(i64::from)?;
+            pin_prefix_matches(buf)
+        }
+        _ => false,
+    };
+    if denied {
+        report_security(security::BPF_DENIED, cmd as u8, 0);
+        return Ok(-EPERM);
+    }
+    Ok(0)
+}
+
+/// `path` starts with the (non-empty) configured pin prefix.
+#[inline(always)]
+fn pin_prefix_matches(path: &[u8; PIN_PREFIX_LEN]) -> bool {
+    for (i, &c) in path.iter().enumerate() {
+        // SAFETY: plain read of a load-time constant; i < PIN_PREFIX_LEN.
+        let p = unsafe { core::ptr::read_volatile(&PIN_PREFIX[i]) };
+        if p == 0 {
+            return i > 0;
+        }
+        if c != p {
+            return false;
+        }
+    }
+    true
 }
 
 /// Kernel license declaration. "Dual MIT/GPL" is GPL-compatible, which unlocks GPL-only helpers.

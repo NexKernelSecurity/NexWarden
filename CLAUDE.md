@@ -14,13 +14,13 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 |---|---|---|---|
 | `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
-| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Detect → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `detect.rs`, `pipeline.rs`, `store.rs`), exports events to SIEM sinks with per-sink queues and a disk spool (`export/`, docs/EXPORT.md) and serves Prometheus metrics (`prom.rs`), keeps the OT asset inventory (`ot.rs`, `store.rs`), handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`), and serves the control plane (`api.rs`, `versions.rs`, `audit.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
+| `nexwarden-agent` | lib + bin `nexwardend` (the lib exists for `nexwardend` and the fuzz targets; not a stable API) | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), self-checks against tampering (`tamper.rs`, docs/THREAT-MODEL.md), runs the reader and the Enrich → Classify → Detect → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `detect.rs`, `pipeline.rs`, `store.rs`), exports events to SIEM sinks with per-sink queues and a disk spool (`export/`, docs/EXPORT.md) and serves Prometheus metrics (`prom.rs`), keeps the OT asset inventory (`ot.rs`, `store.rs`), handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`), and serves the control plane (`api.rs`, `versions.rs`, `audit.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
 | `nexwarden-api` | lib | Apache-2.0 | Control plane API: `proto/nexwarden/v1/agent.proto` (gRPC package `nexwarden.v1`, compiled by protox in `build.rs`, no `protoc`), generated tonic client/server, and the unix-socket client `connect`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI (docs/CLI.md): `status`, `mode`, `events`, `procs`, `flows`, `ot assets`, `policy generate/validate/lint/diff/apply/rollback/list/schema`, `doctor`. Commands live in `src/cli.rs` (clap + std only: `build.rs` includes it to generate completions and man pages). Snapshot tests (insta) against a mock API server. |
-| `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes, JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
+| `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes and minisign signatures (`sign.rs`), JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
 | `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test | integration-test | vm-test`. |
 
-Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what NexWarden defends against, and what not, in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md). Keep the threat model honest when adding features or finding gaps.
 
 Every `.rs` file starts with an SPDX header (`// SPDX-License-Identifier: ...`) matching its crate license.
 
@@ -55,7 +55,8 @@ cargo xtask vm-test --image <url>        # another cloud image (its directory mu
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check
-AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable
+AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable (empty placeholder object)
+cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|event|config>   # fuzz targets
 ```
 
 `vm-test` needs `qemu-system-x86`, `qemu-utils`, `genisoimage` and `musl-tools` (apt names; ring, the export sinks' TLS, compiles C for the static musl build), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI runs `vm-test` on every push and PR after the `check` job: the image is cached per month, and the console is uploaded as an artifact on failure.
@@ -100,7 +101,9 @@ Features that need newer kernels must detect support at runtime and degrade clea
 
 | Feature | Kernel |
 |---|---|
+| BPF LSM `bpf` hook (`tamper.lsm_guard`; also needs `lsm=...,bpf` at boot) | 5.7 |
 | `bpf_loop` helper | 5.17 |
+| `io_uring_submit_req` tracepoint (older kernels: `io_uring_submit_sqe`, found at load time) | 5.18 |
 | `bpf_ima_file_hash` (in-kernel binary hash) | 5.18 |
 | User ring buffer, ring buffer dynptrs | 6.1 |
 | `tcx` link-based TC attach | 6.6 |

@@ -9,8 +9,8 @@ use std::{
 };
 
 use nexwarden_common::{
-    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, ModbusEvent, family, flags, hook,
-    kind, modbus, mode, proto,
+    COMM_LEN, ConnectEvent, EventHeader, ExecEvent, ExitEvent, ModbusEvent, SecurityEvent, family,
+    flags, hook, kind, modbus, mode, proto, security,
 };
 
 /// A decoded ring buffer record.
@@ -24,6 +24,8 @@ pub enum Event {
     Connect(ConnectEvent),
     /// An inspected Modbus/TCP frame.
     Modbus(ModbusEvent),
+    /// A security-relevant action (ptrace, io_uring, refused BPF access).
+    Security(SecurityEvent),
 }
 
 /// Copies a `T` out of an untrusted byte record if it is large enough.
@@ -43,8 +45,48 @@ impl Event {
             kind::EXIT => read(bytes).map(Self::Exit),
             kind::CONNECT => read(bytes).map(Self::Connect),
             kind::MODBUS => read(bytes).map(Self::Modbus),
+            kind::SECURITY => read(bytes).map(Self::Security),
             _ => None,
         }
+    }
+}
+
+/// Name of a [`SecurityEvent::what`].
+pub fn security_action_name(what: u8) -> &'static str {
+    match what {
+        security::PTRACE_ATTACH => "ptrace_attach",
+        security::PTRACE_SEIZE => "ptrace_seize",
+        security::VM_WRITEV => "process_vm_writev",
+        security::IO_URING => "io_uring",
+        security::BPF_DENIED => "bpf_denied",
+        _ => "unknown",
+    }
+}
+
+/// Name of a network io_uring opcode.
+pub fn io_uring_op_name(op: u8) -> &'static str {
+    use security::uring::*;
+    match op {
+        SENDMSG => "sendmsg",
+        ACCEPT => "accept",
+        CONNECT => "connect",
+        SEND => "send",
+        SOCKET => "socket",
+        SEND_ZC => "send_zc",
+        SENDMSG_ZC => "sendmsg_zc",
+        _ => "other",
+    }
+}
+
+/// Name of a `bpf()` command the LSM guard refuses.
+pub fn bpf_cmd_name(cmd: u8) -> &'static str {
+    use security::bpf_cmd::*;
+    match i32::from(cmd) {
+        OBJ_GET => "BPF_OBJ_GET",
+        PROG_GET_FD_BY_ID => "BPF_PROG_GET_FD_BY_ID",
+        MAP_GET_FD_BY_ID => "BPF_MAP_GET_FD_BY_ID",
+        LINK_GET_FD_BY_ID => "BPF_LINK_GET_FD_BY_ID",
+        _ => "other",
     }
 }
 
@@ -261,6 +303,19 @@ mod tests {
         assert!(Event::decode(&buf[..40]).is_none());
         buf[..4].copy_from_slice(&99u32.to_ne_bytes());
         assert!(Event::decode(&buf).is_none());
+        let mut sec = [0u8; size_of::<SecurityEvent>()];
+        sec[..4].copy_from_slice(&kind::SECURITY.to_ne_bytes());
+        assert!(matches!(Event::decode(&sec), Some(Event::Security(_))));
+        assert!(Event::decode(&sec[..50]).is_none());
+    }
+
+    #[test]
+    fn security_names() {
+        for w in 1..=5 {
+            assert_ne!(security_action_name(w), "unknown");
+        }
+        assert_eq!(io_uring_op_name(security::uring::CONNECT), "connect");
+        assert_eq!(bpf_cmd_name(14), "BPF_MAP_GET_FD_BY_ID");
     }
 
     #[test]

@@ -47,6 +47,10 @@ pub struct Config {
     pub metrics: MetricsCfg,
     /// Built-in detections.
     pub alerts: Alerts,
+    /// Self-protection.
+    pub tamper: Tamper,
+    /// Event rate limits.
+    pub limits: Limits,
 }
 
 /// Operating mode written to the kernel `MODE` map.
@@ -309,7 +313,11 @@ pub struct SinkCommon {
 }
 
 fn default_events() -> Vec<EventFilter> {
-    vec![EventFilter::Alert, EventFilter::Decision]
+    vec![
+        EventFilter::Alert,
+        EventFilter::Decision,
+        EventFilter::Security,
+    ]
 }
 
 /// Declares a sink config struct: the common settings plus its own.
@@ -768,12 +776,65 @@ pub struct PolicyCfg {
     /// Policy YAML; a missing file means "no policy" (every identity uncovered,
     /// default allow). Re-read on SIGHUP.
     pub path: PathBuf,
+    /// minisign public keys (the `RW...` line or a whole `minisign.pub`). When set,
+    /// every policy and rule pack file needs a valid `<file>.minisig` by one of
+    /// them, and `policy apply` needs a signature: unsigned policies are rejected.
+    pub trusted_keys: Vec<String>,
 }
 
 impl Default for PolicyCfg {
     fn default() -> Self {
         Self {
             path: "/etc/nexwarden/policy.yaml".into(),
+            trusted_keys: Vec::new(),
+        }
+    }
+}
+
+impl PolicyCfg {
+    /// The parsed trusted keys (validated with the config).
+    pub fn keys(&self) -> nexwarden_policy::sign::Keys {
+        nexwarden_policy::sign::Keys::parse(&self.trusted_keys).unwrap_or_default()
+    }
+}
+
+/// `[tamper]`: self-protection (docs/THREAT-MODEL.md).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tamper {
+    /// Seconds between self-checks (0 = off): the socket hooks still run (heartbeat),
+    /// pinned objects are still ours, and MODE, the policy banks and IDENTITY hold
+    /// what the agent wrote. Any failure raises a critical `tamper` alert.
+    pub check_interval_secs: u64,
+    /// With the BPF LSM active (`lsm=...,bpf`): refuse other processes, root
+    /// included, file descriptors for the agent's maps, programs and links.
+    pub lsm_guard: bool,
+}
+
+impl Default for Tamper {
+    fn default() -> Self {
+        Self {
+            check_interval_secs: 10,
+            lsm_guard: false,
+        }
+    }
+}
+
+/// `[limits]`: behaviour under event storms.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Routine events (allowed connections, exec, exit) written to stdout and the
+    /// sinks per second; beyond it they are sampled and counted
+    /// (`events_sampled`). 0 = no limit. Decisions, alerts, security and Modbus
+    /// violation events are never sampled.
+    pub events_per_second: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            events_per_second: 5000,
         }
     }
 }
@@ -966,6 +1027,9 @@ impl Config {
                 crate::detect::RULES.join(", ")
             );
         }
+        if let Err(e) = nexwarden_policy::sign::Keys::parse(&self.policy.trusted_keys) {
+            bail!("policy.trusted_keys: {e}");
+        }
         if let Some(p) = &self.alerts.threat_intel_file {
             ensure!(
                 p.is_absolute(),
@@ -1007,6 +1071,10 @@ impl Config {
                 self.dns.resolv_conf != new.dns.resolv_conf,
             ),
             ("api.socket", self.api.socket != new.api.socket),
+            (
+                "tamper.lsm_guard",
+                self.tamper.lsm_guard != new.tamper.lsm_guard,
+            ),
             (
                 "sink (export sinks; stdout_events reloads)",
                 self.sink.outputs() != new.sink.outputs(),
