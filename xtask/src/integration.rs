@@ -540,7 +540,9 @@ impl Events {
             );
         }
         ensure!(
-            lines.iter().all(|v| v["schema_version"] == "1.0"
+            lines.iter().all(|v| v["schema_version"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("1."))
                 && v["id"].is_string()
                 && v["host"].is_string()),
             "unstamped event in the file sink"

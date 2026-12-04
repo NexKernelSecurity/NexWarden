@@ -56,7 +56,16 @@ impl Lab {
 
     /// Runs the lab client with the HMI binary: (exit code, output).
     fn hmi(&self, args: &[&str]) -> anyhow::Result<(i32, String)> {
-        let mut a = vec!["exec", "-T", "hmi", HMI_EXE, "/lab/client.py"];
+        // A fresh exec is refused until classified: retry inside the same process.
+        let mut a = vec![
+            "exec",
+            "-T",
+            "-e",
+            "CONNECT_RETRIES=20",
+            "hmi",
+            HMI_EXE,
+            "/lab/client.py",
+        ];
         a.extend_from_slice(args);
         let o = self.compose(&a)?;
         Ok((
@@ -152,16 +161,7 @@ pub fn run(agent: &Path, cli: &Path) -> anyhow::Result<()> {
         refused["exe"], refused["flags"]
     );
 
-    // A just-started process may be refused once before it is classified (the
-    // guard covers unknown processes); its retry must then be the dropped write.
-    let mut write = (0, String::new());
-    for _ in 0..5 {
-        write = lab.hmi(&["write", "0", "9999"])?;
-        if write.0 != 3 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    let write = lab.hmi(&["write", "0", "9999"])?;
     ensure!(
         write.0 == 2,
         "HMI write: want a dropped request (exit 2), got {write:?}"

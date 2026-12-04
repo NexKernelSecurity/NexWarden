@@ -66,16 +66,20 @@ The HMI keeps reading.
 allowed to connect, to send a write:
 
 ```sh
-docker compose exec hmi /opt/hmi/bin/hmi /lab/client.py write 0 9999
+docker compose exec -e CONNECT_RETRIES=10 hmi /opt/hmi/bin/hmi /lab/client.py write 0 9999
 # BLOCKED: no response in 3s (request dropped)
 ```
+
+`CONNECT_RETRIES` lets the client retry a refused `connect()`. A process that
+started a moment ago is unknown until NexWarden classifies it, and the enforced
+guard refuses unknown processes. That usually takes well under a second.
 
 The connection is allowed, but the kernel inspector sees function code 6 (write
 single register), which isn't on the HMI's read-only allow-list, and drops the
 request. The PLC never receives it:
 
 ```sh
-docker compose exec hmi /opt/hmi/bin/hmi /lab/client.py read 0
+docker compose exec -e CONNECT_RETRIES=10 hmi /opt/hmi/bin/hmi /lab/client.py read 0
 # 1200
 ```
 

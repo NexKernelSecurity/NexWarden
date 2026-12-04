@@ -8,6 +8,9 @@
     client.py attack SECONDS       attacker loop: write 9999 to register 0
 
 Every request uses a new connection, like many HMI drivers after a timeout.
+CONNECT_RETRIES (default 0) retries a refused connect every 0.5 s: a process
+started a moment ago is unknown to NexWarden until it is classified, and an
+enforced guard refuses unknown processes.
 Exit codes: 0 done, 2 request dropped (no response), 3 connection refused by
 the host (EPERM), 1 other error.
 """
@@ -22,6 +25,7 @@ import time
 PLC = (os.environ.get("PLC_HOST", "172.30.0.10"), int(os.environ.get("PLC_PORT", "502")))
 UNIT = 1
 TIMEOUT = float(os.environ.get("MODBUS_TIMEOUT", "3"))
+CONNECT_RETRIES = int(os.environ.get("CONNECT_RETRIES", "0"))
 
 
 class Blocked(Exception):
@@ -42,16 +46,21 @@ def recv_exact(s, n):
     return data
 
 
+def connect():
+    for attempt in range(CONNECT_RETRIES + 1):
+        try:
+            return socket.create_connection(PLC, timeout=TIMEOUT)
+        except OSError as e:
+            if e.errno != errno.EPERM:
+                raise
+            if attempt == CONNECT_RETRIES:
+                raise Blocked(3, "BLOCKED: connect() refused by this host (EPERM)") from None
+            time.sleep(0.5)
+
+
 def request(pdu):
     """Sends one PDU to the PLC and returns the response PDU."""
-    try:
-        s = socket.create_connection(PLC, timeout=TIMEOUT)
-    except PermissionError:
-        raise Blocked(3, "BLOCKED: connect() refused by this host (EPERM)") from None
-    except OSError as e:
-        if e.errno == errno.EPERM:
-            raise Blocked(3, "BLOCKED: connect() refused by this host (EPERM)") from None
-        raise
+    s = connect()
     with s:
         tid = int(time.time() * 1000) & 0xFFFF
         s.sendall(struct.pack(">HHHB", tid, 0, len(pdu) + 1, UNIT) + pdu)
