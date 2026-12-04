@@ -18,7 +18,8 @@ use std::{
 };
 
 use nexwarden_common::{
-    ConnectEvent, ModbusEvent, direction, family, flags, hook, modbus, proto, verdict,
+    ConnectEvent, ModbusEvent, SecurityEvent, direction, family, flags, hook, modbus, proto,
+    security, verdict,
 };
 use nexwarden_policy::identity::AGENT_IDENTITY;
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ use crate::{
     metrics::Metrics,
     policy::Engine,
     store::{FlowKey, OtKey, Store},
+    tamper::Heartbeat,
 };
 
 /// Commit when this many records are buffered (or after `FLUSH_EVERY`).
@@ -123,6 +125,17 @@ pub struct Pipeline<M: KernelMaps> {
     run_id: u64,
     seq: u64,
     last_map_usage: Option<Instant>,
+    /// The agent's host pid, when known.
+    agent_pid: Option<u32>,
+    /// Self-checks (see `tamper.rs`): the heartbeat, findings from the main
+    /// thread (pins), and when the maps were last verified.
+    heartbeat: Option<Heartbeat>,
+    tamper_rx: Option<Receiver<String>>,
+    last_tamper_check: Instant,
+    /// `[limits] events_per_second`: the current second and what it used.
+    budget_start: Instant,
+    budget_used: u64,
+    budget_sampled: u64,
 }
 
 impl<M: KernelMaps> Pipeline<M> {
@@ -155,6 +168,13 @@ impl<M: KernelMaps> Pipeline<M> {
             },
             seq: 0,
             last_map_usage: None,
+            agent_pid: None,
+            heartbeat: None,
+            tamper_rx: None,
+            last_tamper_check: Instant::now(),
+            budget_start: Instant::now(),
+            budget_used: 0,
+            budget_sampled: 0,
             procs: BoundedMap::new(entries),
             known_ids: BoundedMap::new(entries),
             cfg,
@@ -173,7 +193,98 @@ impl<M: KernelMaps> Pipeline<M> {
     /// The agent's own host pid: its traffic uses the reserved agent identity.
     pub fn with_agent_pid(mut self, pid: Option<u32>) -> Self {
         self.classifier = Classifier::new(self.cfg.enrich.process_cache_entries, pid);
+        self.agent_pid = pid;
         self
+    }
+
+    /// Self-checks: the heartbeat the main thread sends, and tamper findings it
+    /// makes (pinned objects). Map contents are verified here.
+    pub fn with_tamper(mut self, heartbeat: Heartbeat, findings: Receiver<String>) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self.tamper_rx = Some(findings);
+        self
+    }
+
+    /// Something tampered with the agent: logged at error level, counted, and
+    /// raised as a critical `tamper` alert (suppressed per `key` like any alert).
+    fn tamper(&mut self, key: &str, what: String) {
+        tracing::error!(check = key, "TAMPERING DETECTED: {what}");
+        Metrics::inc(&self.metrics.tamper_detected);
+        let now_ms = self.clock.unix_ms(events::monotonic_ns());
+        let hit = self
+            .detector
+            .raise("tamper", "critical", (0, "nexwardend"), key, what, now_ms);
+        if let Some(h) = hit {
+            self.count_alert(&h, 0);
+            let trigger = json!({ "event": "tamper", "time": self.clock.format(events::monotonic_ns()), "check": key });
+            let trigger = self.stamp(trigger);
+            let a = self.alert_json(&trigger, &h);
+            self.publish(&a);
+        }
+    }
+
+    /// Whether one more routine event goes over `[limits] events_per_second`. It is
+    /// then counted (`events_sampled`), not written; each second with such events
+    /// ends with a warning, so the loss is never silent.
+    fn over_budget(&mut self) -> bool {
+        let limit = u64::from(self.cfg.limits.events_per_second);
+        if limit == 0 {
+            return false;
+        }
+        if self.budget_start.elapsed() >= Duration::from_secs(1) {
+            self.end_budget_second();
+        }
+        self.budget_used += 1;
+        if self.budget_used <= limit {
+            return false;
+        }
+        self.budget_sampled += 1;
+        Metrics::inc(&self.metrics.events_sampled);
+        true
+    }
+
+    fn end_budget_second(&mut self) {
+        if self.budget_sampled > 0 {
+            tracing::warn!(
+                sampled = self.budget_sampled,
+                limit = self.cfg.limits.events_per_second,
+                "event storm: routine events over [limits] events_per_second were counted, not written (decisions, alerts and security events were all written)"
+            );
+        }
+        self.budget_start = Instant::now();
+        self.budget_used = 0;
+        self.budget_sampled = 0;
+    }
+
+    /// Runs the self-checks that are due.
+    fn check_tamper(&mut self) {
+        let findings: Vec<String> = self
+            .tamper_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().take(64).collect())
+            .unwrap_or_default();
+        for f in findings {
+            self.tamper("pins", f);
+        }
+        let every = Duration::from_secs(self.cfg.tamper.check_interval_secs);
+        if every.is_zero() || self.last_tamper_check.elapsed() < every {
+            return;
+        }
+        self.last_tamper_check = Instant::now();
+        let silent: Vec<&str> = self
+            .heartbeat
+            .as_ref()
+            .map(|h| h.silent(Instant::now()))
+            .unwrap_or_default();
+        for hook in silent {
+            self.tamper(
+                hook,
+                format!("the {hook} hook stopped reporting the agent's heartbeat: the program was detached or replaced"),
+            );
+        }
+        for p in self.maps.verify() {
+            self.tamper("maps", p);
+        }
     }
 
     /// Feeds DNS answers (resolver and sniffer) into the policy engine and store.
@@ -341,15 +452,19 @@ impl<M: KernelMaps> Pipeline<M> {
                     filename: Some(events::cstr(&i.filename)),
                 };
                 let entry = self.process(e.hdr.tgid, &snap, true);
-                (self.wants_output() || self.exporter.wants("exec", false)).then(|| {
-                    let v = self.exec_json(e.hdr.ts_ns, &entry);
-                    self.stamp(v)
-                })
+                ((self.wants_output() || self.exporter.wants("exec", false)) && !self.over_budget())
+                    .then(|| {
+                        let v = self.exec_json(e.hdr.ts_ns, &entry);
+                        self.stamp(v)
+                    })
             }
             Event::Exit(e) => {
                 Metrics::inc(&self.metrics.labeled.events[crate::metrics::SLOT_EXIT]);
                 self.procs.remove(&e.hdr.tgid);
-                (self.wants_output() || self.exporter.wants("exit", false)).then(|| {
+                self.maps.forget(e.hdr.tgid);
+                ((self.wants_output() || self.exporter.wants("exit", false))
+                    && !self.over_budget())
+                .then(|| {
                     let v = json!({ "event": "exit", "time": self.clock.format(e.hdr.ts_ns), "tgid": e.hdr.tgid, "comm": events::comm(&e.comm) });
                     self.stamp(v)
                 })
@@ -357,6 +472,12 @@ impl<M: KernelMaps> Pipeline<M> {
             Event::Connect(c) => {
                 Metrics::inc(&self.metrics.labeled.events[crate::metrics::hook_slot(c.hook)]);
                 let tgid = c.hdr.tgid;
+                let by_agent = self.agent_pid.is_some_and(|p| p == tgid);
+                if let Some(hb) = self.heartbeat.as_mut()
+                    && hb.observe(c, by_agent, Instant::now())
+                {
+                    return;
+                }
                 let entry = (tgid != 0).then(|| {
                     let snap = self.maps.process(tgid).unwrap_or_else(|| Snapshot {
                         comm: events::comm(&c.comm),
@@ -373,10 +494,11 @@ impl<M: KernelMaps> Pipeline<M> {
                 self.evaluate(c, entry.as_deref());
                 let decision = c.verdict == verdict::DENY
                     || c.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0;
-                let wanted = self.wants_output()
-                    || self.has_subscribers()
-                    || self.exporter.wants("connect", decision)
-                    || !hits.is_empty();
+                let wanted = !hits.is_empty()
+                    || (self.wants_output()
+                        || self.has_subscribers()
+                        || self.exporter.wants("connect", decision))
+                        && (decision || !self.over_budget());
                 wanted.then(|| {
                     let v = self.connect_json(c, entry.as_deref());
                     let v = self.stamp(v);
@@ -395,9 +517,10 @@ impl<M: KernelMaps> Pipeline<M> {
                 self.modbus(m, entry.as_deref());
                 let decision = m.verdict == verdict::DENY
                     || m.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0;
-                (self.wants_output()
+                ((self.wants_output()
                     || self.has_subscribers()
                     || self.exporter.wants("modbus", decision))
+                    && (decision || !self.over_budget()))
                 .then(|| {
                     let v = self.modbus_json(m, entry.as_deref());
                     let v = self.stamp(v);
@@ -406,6 +529,20 @@ impl<M: KernelMaps> Pipeline<M> {
                     }
                     v
                 })
+            }
+            Event::Security(s) => {
+                Metrics::inc(&self.metrics.labeled.events[crate::metrics::SLOT_SECURITY]);
+                let hit = self.security(s);
+                let v = self.security_json(s);
+                let v = self.stamp(v);
+                if let Some(tx) = &self.live {
+                    let _ = tx.send(Arc::new(v.clone()));
+                }
+                if let Some(h) = &hit {
+                    alerts.push(self.alert_json(&v, h));
+                }
+                // Always exported: these are rare and security-relevant.
+                Some(v)
             }
         };
         if let Some(line) = line {
@@ -453,6 +590,7 @@ impl<M: KernelMaps> Pipeline<M> {
             local_port: c.local_port,
             new_flow: false,
             new_listener: false,
+            exe_deleted: entry.is_some_and(|e| e.record.exe_deleted),
         };
         let now_ms = self.clock.unix_ms(c.hdr.ts_ns);
         if identity != 0 && identity != AGENT_IDENTITY {
@@ -466,19 +604,113 @@ impl<M: KernelMaps> Pipeline<M> {
         }
         let hits = self.detector.check(&f, now_ms);
         for h in &hits {
-            Metrics::inc(&self.metrics.alerts_raised);
-            if let Ok(mut a) = self.metrics.labeled.alerts.lock() {
-                *a.entry(h.rule).or_insert(0) += 1;
-            }
-            tracing::warn!(
-                rule = h.rule,
-                severity = h.severity,
-                identity = format!("{identity:016x}"),
-                "alert: {}",
-                h.summary
-            );
+            self.count_alert(h, identity);
         }
         hits
+    }
+
+    fn count_alert(&self, h: &Hit, identity: u64) {
+        Metrics::inc(&self.metrics.alerts_raised);
+        if let Ok(mut a) = self.metrics.labeled.alerts.lock() {
+            *a.entry(h.rule).or_insert(0) += 1;
+        }
+        tracing::warn!(
+            rule = h.rule,
+            severity = h.severity,
+            identity = format!("{identity:016x}"),
+            "alert: {}",
+            h.summary
+        );
+    }
+
+    /// Identity of a live process: the pipeline's cache, else IDENTITY.
+    fn identity_of(&self, tgid: u32) -> u64 {
+        self.procs
+            .get(&tgid)
+            .map(|e| e.class.id)
+            .or_else(|| self.maps.identity(tgid))
+            .unwrap_or(0)
+    }
+
+    /// Detections for a security event (ptrace, process_vm_writev, io_uring, the
+    /// BPF LSM guard).
+    fn security(&mut self, s: &SecurityEvent) -> Option<Hit> {
+        let actor = self.identity_of(s.hdr.tgid);
+        let comm = events::comm(&s.comm);
+        let action = events::security_action_name(s.what);
+        let now_ms = self.clock.unix_ms(s.hdr.ts_ns);
+        let hit = match s.what {
+            security::PTRACE_ATTACH | security::PTRACE_SEIZE | security::VM_WRITEV => {
+                if self.agent_pid.is_some_and(|p| p == s.target) {
+                    self.tamper(
+                        action,
+                        format!("{comm} (pid {}) used {action} on nexwardend", s.hdr.tgid),
+                    );
+                    return None;
+                }
+                let target = self.identity_of(s.target);
+                (target != 0 && self.engine.grants_network(target))
+                    .then(|| {
+                        self.detector.raise(
+                            "ptrace_network_identity",
+                            "high",
+                            (actor, &comm),
+                            &format!("{target:016x}"),
+                            format!(
+                                "{comm} (pid {}) used {action} on pid {}, whose identity the policy allows to use the network",
+                                s.hdr.tgid, s.target
+                            ),
+                            now_ms,
+                        )
+                    })
+                    .flatten()
+            }
+            security::IO_URING => self.detector.raise(
+                "io_uring_network",
+                "medium",
+                (actor, &comm),
+                events::io_uring_op_name(s.op),
+                format!(
+                    "{comm} (pid {}) submitted an io_uring {} operation",
+                    s.hdr.tgid,
+                    events::io_uring_op_name(s.op)
+                ),
+                now_ms,
+            ),
+            security::BPF_DENIED => {
+                self.tamper(
+                    "bpf_lsm",
+                    format!(
+                        "{comm} (pid {}) tried {} on a NexWarden object (denied by the BPF LSM guard)",
+                        s.hdr.tgid,
+                        events::bpf_cmd_name(s.op)
+                    ),
+                );
+                None
+            }
+            _ => None,
+        };
+        if let Some(h) = &hit {
+            self.count_alert(h, actor);
+        }
+        hit
+    }
+
+    fn security_json(&self, s: &SecurityEvent) -> Value {
+        let mut v = json!({
+            "event": "security", "time": self.clock.format(s.hdr.ts_ns),
+            "action": events::security_action_name(s.what), "tgid": s.hdr.tgid,
+            "comm": events::comm(&s.comm), "uid": s.uid, "identity_id": s.identity_id,
+        });
+        match s.what {
+            security::IO_URING => v["op"] = events::io_uring_op_name(s.op).into(),
+            security::BPF_DENIED => v["op"] = events::bpf_cmd_name(s.op).into(),
+            _ => {
+                v["target"] = s.target.into();
+                v["target_identity_id"] = self.identity_of(s.target).into();
+            }
+        }
+        v
     }
 
     /// An alert: the triggering event's fields plus the rule's.
@@ -683,7 +915,7 @@ impl<M: KernelMaps> Pipeline<M> {
             "direction": dir_name(c.direction), "family": events::family_name(c.family),
             "protocol": if c.family == family::PACKET { "-".into() } else { events::protocol_name(c.protocol) },
             "verdict": if c.verdict == verdict::DENY { "deny" } else { "allow" },
-            "mode": events::mode_name(u32::from(c.mode)), "flags": events::flag_names(c.flags),
+            "mode": events::mode_name(u32::from(c.mode)), "flags": flag_names(c.flags, r),
         });
         if has_peer {
             v["local"] = events::endpoint(c.local_addr, c.local_port).into();
@@ -722,6 +954,9 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Commits and prunes when due (`force`: commit now).
     pub fn maintain(&mut self, force: bool) {
         self.sync_gauges();
+        if self.budget_sampled > 0 && self.budget_start.elapsed() >= Duration::from_secs(1) {
+            self.end_budget_second();
+        }
         self.detector.refresh_intel(false);
         let every = Duration::from_secs(self.cfg.metrics.map_usage_interval_secs);
         if self.cfg.metrics.enabled && self.last_map_usage.is_none_or(|t| t.elapsed() >= every) {
@@ -809,6 +1044,7 @@ impl<M: KernelMaps> Pipeline<M> {
             heartbeat.store(events::monotonic_ns(), Relaxed);
             self.drain_dns();
             self.drain_commands();
+            self.check_tamper();
             if cfg_rx.has_changed().unwrap_or(false) {
                 let cfg = Arc::clone(&cfg_rx.borrow_and_update());
                 self.set_config(cfg);
@@ -817,6 +1053,19 @@ impl<M: KernelMaps> Pipeline<M> {
         }
         self.maintain(true);
     }
+}
+
+/// Kernel flags plus what enrichment found about the binary.
+fn flag_names(f: u16, r: Option<&ProcessRecord>) -> Vec<&'static str> {
+    let mut names = events::flag_names(f);
+    if let Some(exe) = r.filter(|r| r.exe_deleted).and_then(|r| r.exe.as_deref()) {
+        names.push(if exe.starts_with("/memfd:") {
+            "memfd_exe"
+        } else {
+            "exe_deleted"
+        });
+    }
+    names
 }
 
 fn dir_name(d: u8) -> &'static str {
@@ -915,6 +1164,39 @@ mod tests {
             local_addr: ipv4_mapped([10, 0, 0, 2]),
             remote_addr: ipv4_mapped([10, 0, 0, 5]),
             comm: comm("x"),
+        })
+    }
+
+    /// Captures the pipeline's stdout.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedBuf {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    fn sec(tgid: u32, what: u8, target: u32, op: u8) -> Event {
+        Event::Security(SecurityEvent {
+            hdr: hdr(kind::SECURITY, tgid),
+            identity_id: 0,
+            target,
+            uid: 0,
+            what,
+            op,
+            _pad: [0; 6],
+            comm: comm("gdb"),
         })
     }
 
@@ -1046,6 +1328,7 @@ mod tests {
                 crate::config::EventFilter::Connect,
                 crate::config::EventFilter::Alert,
                 crate::config::EventFilter::Modbus,
+                crate::config::EventFilter::Security,
             ],
             flush_ms: 1,
             ..Default::default()
@@ -1063,6 +1346,8 @@ mod tests {
         p.handle(&exec(66, 1, "/tmp/x"));
         p.handle(&connect(66, [10, 0, 0, 5], 502, 0));
         p.handle(&modbus_write(66));
+        p.handle(&sec(66, security::IO_URING, 0, security::uring::CONNECT));
+        p.handle(&sec(66, security::PTRACE_ATTACH, 77, 0));
         p.handle(&exit(66));
         p.maintain(true);
         // The connect and the inspected write count towards one Modbus asset.
@@ -1085,7 +1370,11 @@ mod tests {
         let rules: Vec<&str> = events.iter().filter_map(|e| e["rule"].as_str()).collect();
         assert_eq!(
             rules,
-            ["server_first_outbound", "temp_exe_network"],
+            [
+                "server_first_outbound",
+                "temp_exe_network",
+                "io_uring_network"
+            ],
             "{events:#?}"
         );
         let ids: std::collections::HashSet<&str> =
@@ -1133,6 +1422,91 @@ mod tests {
         h.process(78, 1, "sshd", "/usr/sbin/sshd", &["sshd"], 0, "0::/\n");
         p.handle(&connect(78, [1, 1, 1, 1], 443, 0));
         assert_eq!(p.maps.ids[&78], 4242);
+    }
+
+    #[test]
+    fn security_events_raise_ptrace_and_tamper_alerts() {
+        let h = FakeHost::new();
+        h.process(
+            42,
+            1,
+            "gw",
+            "/opt/gw",
+            &["gw"],
+            0,
+            "0::/
+",
+        );
+        h.process(
+            43,
+            1,
+            "calc",
+            "/opt/calc",
+            &["calc"],
+            0,
+            "0::/
+",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let exe = h.path("opt/gw").display().to_string();
+        let policy = d.path().join("policy.yaml");
+        std::fs::write(
+            &policy,
+            format!(
+                "apiVersion: nexwarden/v1
+kind: Policy
+metadata: {{ name: t }}
+defaultAction: allow
+rules:
+  - name: gw
+    selector: {{ exe: {exe:?} }}
+    network: [ {{ protocol: tcp, cidr: 10.0.0.0/8, ports: [502] }} ]
+"
+            ),
+        )
+        .unwrap();
+        let mut p = pipeline(&h, d.path(), |c| {
+            c.policy.path = policy.clone();
+            c.sink.stdout_events = false;
+        })
+        .with_agent_pid(Some(500));
+        p.load_policy();
+        p.handle(&exec(42, 1, "/opt/gw"));
+        p.handle(&exec(43, 1, "/opt/calc"));
+        // ptrace into a process without network permissions: an event, no alert.
+        p.handle(&sec(9, security::PTRACE_ATTACH, 43, 0));
+        assert_eq!(p.metrics.alerts_raised.load(Relaxed), 0);
+        p.handle(&sec(9, security::PTRACE_ATTACH, 42, 0));
+        assert_eq!(p.metrics.alerts_raised.load(Relaxed), 1, "network identity");
+        p.handle(&sec(9, security::PTRACE_SEIZE, 42, 0));
+        assert_eq!(p.metrics.alerts_raised.load(Relaxed), 1, "suppressed");
+        // Anything aimed at the agent, and LSM denials, are tampering.
+        p.handle(&sec(9, security::VM_WRITEV, 500, 0));
+        p.handle(&sec(9, security::BPF_DENIED, 0, 14));
+        assert_eq!(p.metrics.tamper_detected.load(Relaxed), 2);
+        assert_eq!(p.metrics.alerts_raised.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn routine_events_over_the_budget_are_counted_decisions_always_pass() {
+        let h = FakeHost::new();
+        let d = tempfile::tempdir().unwrap();
+        let out = SharedBuf::default();
+        let mut p = pipeline(&h, d.path(), |c| c.limits.events_per_second = 2);
+        p.out = Some(Box::new(out.clone()));
+        for pid in 10..15 {
+            p.handle(&exec(pid, 1, "/bin/true"));
+        }
+        assert_eq!(p.metrics.events_sampled.load(Relaxed), 3);
+        p.handle(&connect(10, [10, 0, 0, 1], 22, flags::WOULD_DENY));
+        p.handle(&sec(10, security::PTRACE_ATTACH, 11, 0));
+        assert_eq!(p.metrics.events_sampled.load(Relaxed), 3, "never sampled");
+        let text = out.text();
+        let kinds: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split("\"event\":\"").nth(1)?.split('"').next())
+            .collect();
+        assert_eq!(kinds, ["exec", "exec", "connect", "security"]);
     }
 
     #[test]

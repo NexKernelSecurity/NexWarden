@@ -63,6 +63,11 @@ say "CapEff $(grep CapEff /proc/$pid/status | awk '{print $2}') = $(capsh --deco
 sleep 35
 [ "$(systemctl show -p MainPID --value nexwardend)" = "$pid" ] && [ "$(systemctl show -p NRestarts --value nexwardend)" = 0 ] || sd=1
 say "watchdog: pid after 35s $(systemctl show -p MainPID --value nexwardend), restarts $(systemctl show -p NRestarts --value nexwardend)"
+# Self-checks ran (10 s interval) under the unit's sandbox without false alarms.
+tampers=$(journalctl -u nexwardend --no-pager | grep -c "TAMPERING DETECTED")
+say "tamper self-check: $tampers findings"
+[ "$tampers" = 0 ] || { journalctl -u nexwardend --no-pager | grep "TAMPERING" | sed 's/^/NWVM| /'; sd=1; }
+say "$(systemd-analyze security nexwardend --no-pager 2>/dev/null | grep 'Overall exposure')"
 printf '[agent]\nmode = "learn"\n' > /etc/nexwarden/config.toml
 systemctl reload nexwardend || sd=1
 sleep 1
@@ -77,15 +82,15 @@ kill -9 "$(systemctl show -p MainPID --value nexwardend)"
 sleep 0.5
 links=$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null | wc -l)
 say "keep: $links links still pinned after SIGKILL: $(ls /sys/fs/bpf/nexwarden/links | tr '\n' ' ')"
-[ "$links" = 14 ] || sd=1   # 14 programs
+[ "$links" = 17 ] || sd=1   # 17 programs (the LSM guard is off)
 # Restart=on-failure brings it back after 2 s; start-up then takes a few seconds more.
 for i in $(seq 30); do
   released=$(journalctl -u nexwardend -o cat --no-pager | grep -c 'released link left attached by a previous run')
-  [ "$released" -ge 14 ] && [ "$(systemctl is-active nexwardend)" = active ] && break
+  [ "$released" -ge 17 ] && [ "$(systemctl is-active nexwardend)" = active ] && break
   sleep 1
 done
 say "keep: restarted agent released $released old links, active=$(systemctl is-active nexwardend)"
-[ "$released" -ge 14 ] || sd=1
+[ "$released" -ge 17 ] || sd=1
 systemctl stop nexwardend
 printf '[agent]\non_exit = "detach"\n' > /etc/nexwarden/config.toml
 systemctl start nexwardend && systemctl stop nexwardend

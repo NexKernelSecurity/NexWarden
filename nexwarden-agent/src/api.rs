@@ -754,7 +754,7 @@ impl Agent for Service {
         &self,
         req: Request<pb::ApplyPolicyRequest>,
     ) -> Result<Response<pb::ApplyPolicyResponse>, Status> {
-        let args = json!({ "source": req.get_ref().source, "bytes": req.get_ref().yaml.len(), "dry_run": req.get_ref().dry_run });
+        let args = json!({ "source": req.get_ref().source, "bytes": req.get_ref().yaml.len(), "dry_run": req.get_ref().dry_run, "signed": !req.get_ref().signature.is_empty() });
         let access = if req.get_ref().dry_run {
             Access::Read
         } else {
@@ -767,6 +767,26 @@ impl Agent for Service {
         } else {
             r.source.as_str()
         };
+        // Signed policies: with trusted keys configured, nothing unsigned installs.
+        let keys = self.cfg().policy.keys();
+        let signature = (!r.signature.is_empty()).then_some(r.signature.as_str());
+        let checked = match (keys.is_empty(), signature) {
+            (true, _) => Ok(()),
+            (false, None) => Err(
+                "policy.trusted_keys is set: the policy must be signed (minisign -Sm <file>, then apply it with its .minisig next to it)".to_owned(),
+            ),
+            (false, Some(sig)) => keys
+                .verify(r.yaml.as_bytes(), sig)
+                .map_err(|e| format!("signature rejected: {e}")),
+        };
+        if let Err(e) = checked {
+            if !r.dry_run {
+                self.0
+                    .audit
+                    .record(now_ms(), who, "ApplyPolicy", args, "denied", &e);
+            }
+            return Err(Status::permission_denied(e));
+        }
         let policy: Policy = match nexwarden_policy::from_str(&r.yaml, origin) {
             Ok(p) => p,
             Err(e) => {
@@ -803,7 +823,7 @@ impl Agent for Service {
             let (meta, prev) = self
                 .0
                 .versions
-                .add(&r.yaml, meta)
+                .add(&r.yaml, signature, meta)
                 .map_err(|e| format!("{e:#}"))?;
             match self.switch(Some(meta.version), prev).await {
                 Ok(generation) => Ok((meta, generation)),
@@ -967,18 +987,22 @@ mod tests {
 
     /// The real server on a temporary socket, with the test's own uid as admin and
     /// a fake pipeline that installs whatever it is asked to.
-    async fn server(
-        d: &Path,
-        admin: bool,
-    ) -> (
+    type Server = (
         nexwarden_api::v1::agent_client::AgentClient<tonic::transport::Channel>,
         Arc<Versions>,
         Arc<Audit>,
-    ) {
+    );
+
+    async fn server(d: &Path, admin: bool) -> Server {
+        server_cfg(d, admin, |_| {}).await
+    }
+
+    async fn server_cfg(d: &Path, admin: bool, tweak: impl FnOnce(&mut Config)) -> Server {
         let store = crate::store::Store::open(d).unwrap();
         let mut cfg = Config::default();
         cfg.agent.state_dir = d.to_owned();
         cfg.policy.path = d.join("none.yaml");
+        tweak(&mut cfg);
         let (cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
         std::mem::forget(cfg_tx);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Command>(4);
@@ -1046,6 +1070,7 @@ mod tests {
             yaml: yaml.into(),
             source: "p.yaml".into(),
             dry_run: false,
+            signature: String::new(),
         };
         let a = c.apply_policy(apply(P1)).await.unwrap().into_inner();
         assert_eq!(a.version.unwrap().version, 1);
@@ -1100,6 +1125,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trusted_keys_require_a_valid_signature() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let sign = |sk: &minisign::SecretKey, data: &str| {
+            minisign::sign(None, sk, std::io::Cursor::new(data.as_bytes()), None, None)
+                .unwrap()
+                .to_string()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let key = kp.pk.to_base64();
+        let (mut c, versions, audit) =
+            server_cfg(d.path(), true, |cfg| cfg.policy.trusted_keys = vec![key]).await;
+        let apply = |signature: String| pb::ApplyPolicyRequest {
+            yaml: P1.into(),
+            source: "p.yaml".into(),
+            dry_run: false,
+            signature,
+        };
+        for (sig, why) in [
+            (String::new(), "must be signed"),
+            (sign(&other.sk, P1), "signature rejected"),
+            (sign(&kp.sk, &P1.replace("p1", "p2")), "signature rejected"),
+        ] {
+            let e = c.apply_policy(apply(sig)).await.unwrap_err();
+            assert_eq!(e.code(), tonic::Code::PermissionDenied);
+            assert!(e.message().contains(why), "{}", e.message());
+        }
+        assert_eq!(versions.current(), None);
+        let v = c
+            .apply_policy(apply(sign(&kp.sk, P1)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(v.version.unwrap().version, 1);
+        // Stored next to the version, so reloads and rollbacks verify it again.
+        assert!(d.path().join("policies/1.yaml.minisig").exists());
+        let log = std::fs::read_to_string(audit.path()).unwrap();
+        assert_eq!(log.matches("\"denied\"").count(), 3, "{log}");
+    }
+
+    #[tokio::test]
     async fn a_failed_install_keeps_the_previous_version() {
         let d = tempfile::tempdir().unwrap();
         let (mut c, versions, audit) = server(d.path(), true).await;
@@ -1107,6 +1173,7 @@ mod tests {
             yaml: yaml.into(),
             source: "p.yaml".into(),
             dry_run: false,
+            signature: String::new(),
         };
         c.apply_policy(apply(P1)).await.unwrap();
         let e = c
@@ -1227,6 +1294,7 @@ mod tests {
             yaml: P1.into(),
             source: "p.yaml".into(),
             dry_run: false,
+            signature: String::new(),
         };
         let e = c.apply_policy(req.clone()).await.unwrap_err();
         assert_eq!(e.code(), tonic::Code::PermissionDenied);
@@ -1234,6 +1302,7 @@ mod tests {
         // A dry run only reads.
         c.apply_policy(pb::ApplyPolicyRequest {
             dry_run: true,
+            signature: String::new(),
             ..req
         })
         .await

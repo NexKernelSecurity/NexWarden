@@ -111,6 +111,37 @@ Limits:
 
 Instead of the CLI, the policy can live at `policy.path` with `agent.mode` in the config file and `systemctl reload nexwardend`. Once a version has been applied with `policy apply`, it takes precedence over `policy.path`; likewise `nexwarden mode` over `agent.mode` (until `nexwarden mode --reset`).
 
+## Signed policies
+
+A policy can be signed with [minisign](https://jedisct1.github.io/minisign/)
+(Ed25519). With `policy.trusted_keys` set in the agent config (docs/CONFIG.md),
+nothing unsigned is installed:
+
+- `policy.path` and every file it includes need a `<file>.minisig` made by one of
+  the trusted keys, over the file's exact bytes;
+- `nexwarden policy apply <file>` sends `<file>.minisig` along with the file. The
+  agent verifies it before anything else (an unsigned or badly signed policy is
+  refused with exit code 4 and recorded as `denied` in the audit log) and stores
+  it next to the version, so reloads and `policy rollback` verify it again;
+- a signed file applied through the API is sent as is, so it cannot use
+  `include:` (sign a single file, or install a policy with includes through
+  `policy.path`).
+
+```sh
+minisign -G -p nexwarden.pub -s nexwarden.key   # once, on an offline machine
+minisign -Sm policy.yaml -s nexwarden.key        # writes policy.yaml.minisig
+nexwarden policy apply policy.yaml               # sends both
+```
+
+```toml
+[policy]
+trusted_keys = ["RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"]  # the key line of nexwarden.pub, or the whole file
+```
+
+Signing keeps a compromised management account, or anyone who can write
+`policy.path` but not sign, from loosening the policy. Keep the secret key off
+the hosts the agent protects. Without `trusted_keys`, signatures are ignored.
+
 ## How a policy reaches the kernel
 
 `nexwardend` compiles the policy for every identity it has seen and writes the result, including the default action, into the inactive one of two kernel policy maps. It then flips `MODE.policy_gen` with a single array write that changes nothing else. A decision reads the generation once, so it sees the old policy or the new one, never a mix. Generation and map choice are explained in docs/ARCHITECTURE.md.

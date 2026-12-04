@@ -70,7 +70,7 @@ map_usage_interval_secs = 30                # how often kernel map usage is coun
 [alerts]
 # Built-in detections (docs/EVENTS.md, "Alerts"). They run in every mode and never block.
 enabled = true
-disabled_rules = []                         # server_first_outbound, temp_exe_network, new_listener, raw_socket, threat_intel
+disabled_rules = []                         # server_first_outbound, temp_exe_network, deleted_exe_network, new_listener, raw_socket, threat_intel, ptrace_network_identity, io_uring_network, tamper
 # Basenames (or absolute paths) of server binaries whose first outbound connection to a
 # new destination is an alert.
 server_binaries = ["nginx", "apache2", "httpd", "lighttpd", "caddy", "haproxy", "sshd", "postgres", "mysqld", "mariadbd", "redis-server", "mongod", "memcached", "named", "dovecot", "vsftpd", "proftpd", "smbd", "slapd", "php-fpm", "mosquitto", "influxd"]
@@ -84,6 +84,21 @@ suppress_secs = 3600                        # the same alert (rule, identity, ke
 # Policy YAML (docs/POLICY.md). Missing file = no policy: nothing is enforced beyond
 # unknown_action. Re-read on reload; a policy that fails to load keeps the old one.
 path = "/etc/nexwarden/policy.yaml"
+# minisign public keys ("RW..." lines or whole minisign.pub files). When set, the policy
+# file and every included file need a valid <file>.minisig by one of them, and
+# `nexwarden policy apply` needs the file's signature: unsigned policies are rejected.
+trusted_keys = []
+
+[tamper]
+# Self-protection (docs/THREAT-MODEL.md). Failures raise critical `tamper` alerts.
+check_interval_secs = 10                    # heartbeat of the socket hooks, pins, MODE/policy/IDENTITY contents (0 = off)
+lsm_guard = false                           # restart; BPF LSM (lsm=...,bpf): other processes cannot open the agent's BPF objects
+
+[limits]
+# Routine events (allowed connections, exec, exit) written per second; the rest are
+# counted (events_sampled) and summarized in a warning each second, not written.
+# Decisions, alerts and security events always pass. The store and policy still see everything.
+events_per_second = 5000                    # 0 = no limit
 
 [dns]
 sniff = true                                # restart; learn answers from DNS responses, per process (CAP_NET_RAW at start)

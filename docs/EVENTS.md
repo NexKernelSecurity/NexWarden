@@ -3,11 +3,11 @@
 NexWarden emits one JSON object per event: on stdout (`[sink] stdout_events`), on
 the API (`nexwarden events`) and to every configured export sink
 ([EXPORT.md](EXPORT.md)). This page documents the **native schema**, version
-`1.1`, and how sinks render it as ECS, OCSF and CEF.
+`1.2`, and how sinks render it as ECS, OCSF and CEF.
 
 ## Versioning
 
-Every exported event carries `schema_version` (`"1.1"`; `1.1` added the `modbus` event and the `ot_guard` flag).
+Every exported event carries `schema_version` (`"1.2"`; `1.1` added the `modbus` event and the `ot_guard` flag; `1.2` added the `security` event, the `exe_deleted` and `memfd_exe` flags and the `deleted_exe_network`, `ptrace_network_identity`, `io_uring_network` and `tamper` alerts).
 
 - **Minor** bump (`1.1`): fields added. Consumers must ignore unknown fields.
 - **Major** bump (`2.0`): a field renamed, removed or changing type, announced in
@@ -25,9 +25,10 @@ versions are inside each rendered event (`ecs.version`, `metadata.version`).
 | `exit` | A process exited. |
 | `connect` | A network event at a kernel hook: connect, accept, send/receive on an unconnected socket, socket creation, listen. |
 | `modbus` | A Modbus/TCP request (or exception response) the kernel inspector parsed on a connection to the inspected port of an OT guard ([OT-SAFETY.md](OT-SAFETY.md)). |
+| `security` | A process attached to another with `ptrace` or wrote its memory with `process_vm_writev`, submitted an io_uring network operation (first per process and operation), or was denied access to a NexWarden BPF object by the BPF LSM guard ([THREAT-MODEL.md](THREAT-MODEL.md)). |
 | `alert` | A built-in detection fired. Carries the triggering event's fields plus the rule's. |
 
-By default sinks receive `alert` and decision events (a `connect` or `modbus`
+By default sinks receive `alert`, `security` and decision events (a `connect` or `modbus`
 that was denied, would be in enforce mode, or broke an audit-only OT guard); see `events` in [EXPORT.md](EXPORT.md).
 
 ## Fields
@@ -36,8 +37,8 @@ Common to every exported event:
 
 | Field | Type | Description |
 |---|---|---|
-| `event` | string | `exec`, `exit`, `connect`, `modbus` or `alert`. |
-| `schema_version` | string | `"1.1"`. |
+| `event` | string | `exec`, `exit`, `connect`, `modbus`, `security` or `alert`. |
+| `schema_version` | string | `"1.2"`. |
 | `id` | string | Unique event id: `<agent run id, 16 hex>-<sequence>`. Stable across retries, so sinks deduplicate on it. |
 | `time` | string | RFC 3339 UTC time from the kernel's monotonic clock, microseconds. |
 | `host` | string | Host name (the host's when the agent runs in a container). |
@@ -78,7 +79,7 @@ Network fields (`connect`, `modbus`, `alert`):
 | `ethertype` | string | Packet sockets: the ethertype, e.g. `0x0003`. |
 | `verdict` | string | `allow` or `deny` (what the kernel did). |
 | `mode` | string | Mode the kernel was in: `learn`, `audit` or `enforce`. |
-| `flags` | array of string | `unknown_identity`, `would_deny` (enforce mode would deny), `audit_rule`, `no_rule`, `raw_socket`, `observe_only`, `no_process`, `uncovered`, `ot_guard` (an OT guard decided: the port is guarded and no rule names it, or a Modbus function code is not allowed). |
+| `flags` | array of string | `unknown_identity`, `would_deny` (enforce mode would deny), `audit_rule`, `no_rule`, `raw_socket`, `observe_only`, `no_process`, `uncovered`, `ot_guard` (an OT guard decided: the port is guarded and no rule names it, or a Modbus function code is not allowed), `exe_deleted` (the binary was deleted or replaced after exec), `memfd_exe` (the binary is a memfd: fileless execution). |
 
 Modbus fields (`modbus`; the request fields only when `modbus_status` is `ok`):
 
@@ -96,6 +97,15 @@ Modbus fields (`modbus`; the request fields only when `modbus_status` is `ok`):
 Requests are reported once per minute per (connection, unit, function) when
 allowed, and at most once per second when they break the allow-list.
 
+Security fields (`security`; also `uid` and `identity_id`, the actor's):
+
+| Field | Type | Description |
+|---|---|---|
+| `action` | string | `ptrace_attach`, `ptrace_seize`, `process_vm_writev`, `io_uring` or `bpf_denied`. |
+| `target` | integer | ptrace and `process_vm_writev`: the target pid. |
+| `target_identity_id` | integer | Identity of the target (0 = unknown). |
+| `op` | string | `io_uring`: the operation (`connect`, `sendmsg`, `send`, `accept`, `socket`...). `bpf_denied`: the bpf command (`BPF_OBJ_GET`, `BPF_MAP_GET_FD_BY_ID`...). |
+
 Alert fields (`alert`):
 
 | Field | Type | Description |
@@ -106,6 +116,7 @@ Alert fields (`alert`):
 | `indicator` | string | The matched indicator (`threat_intel`: the IP address). |
 | `trigger` | string | Hook of the triggering event. |
 | `trigger_id` | string | `id` of the triggering event (exported too when a sink takes it). |
+| `check` | string | `tamper` alerts raised by a self-check: `pins`, `maps`, `bpf_lsm`, the action aimed at the agent, or the hook whose heartbeat stopped. |
 
 Present on the live API stream only, not exported: `kernel_identity_id` (the
 identity the kernel saw, on decision log entries).
@@ -121,6 +132,10 @@ key)` alerts at most once per `[alerts] suppress_secs` (default 1 h).
 | `temp_exe_network` | high | A process whose executable is under `[alerts] temp_paths` (`/tmp/`, `/var/tmp/`, `/dev/shm/`) or is a memfd uses the network. |
 | `new_listener` | medium | An identity starts listening on a TCP port it never listened on before. |
 | `raw_socket` | medium | A raw or packet socket is opened by a process not in `[alerts] raw_socket_allow`. |
+| `deleted_exe_network` | high | A process whose binary was deleted or replaced after it started uses the network (memfds are `temp_exe_network`). |
+| `ptrace_network_identity` | high | A process used `ptrace` (attach or seize) or `process_vm_writev` on a process whose identity a policy rule grants network access: code injection into an allowed process. |
+| `io_uring_network` | medium | A process submitted an io_uring network operation (once per process and operation in the kernel, then suppressed like any alert). The connection itself still passes the cgroup hooks. |
+| `tamper` | critical | A self-check failed: a hook stopped reporting the agent's heartbeat, a pin was replaced, MODE, the active policy bank or IDENTITY changed behind the agent's back, a process used ptrace or `process_vm_writev` on the agent, or the BPF LSM guard denied access to a NexWarden object. |
 | `threat_intel` | critical | A connection to or from an address in `[alerts] threat_intel_file` (one IP or CIDR per line, `#` comments; reloaded when the file changes). |
 
 Disable rules with `[alerts] disabled_rules`, or all with `enabled = false`.
@@ -147,6 +162,7 @@ Disable rules with `[alerts] disabled_rules`, or all with `enabled = false`.
 | `rule`, `summary`, `severity` | `rule.id`, `rule.name`, `rule.description`, `event.severity` (syslog scale) |
 | `indicator` | `threat.indicator.ip` |
 | `event` = `modbus` | `network.protocol` `modbus`, `event.action` `modbus`; the `modbus_*` fields under `nexwarden.*` |
+| `event` = `security` | `event.category` `process`, `event.type` `access`, `event.action` = `action`; `target` also as `process.target.pid` |
 | everything else | `nexwarden.<field>` |
 
 `related.ip`, `related.user` and `related.hash` are filled for pivoting.
@@ -163,6 +179,8 @@ Disable rules with `[alerts] disabled_rules`, or all with `enabled = false`.
 | `connect` without a peer (socket creation) | Network Activity (4001) | Other (99) |
 | `modbus` | Network Activity (4001) | Open (1), or Refuse (5) when denied; `modbus_*` under `unmapped.nexwarden` |
 | `exec` / `exit` | Process Activity (1007) | Launch (1) / Terminate (2) |
+| `security` with a `target` | Process Activity (1007) | Inject (4) |
+| `security` without a target | Process Activity (1007) | Other (99) |
 | `alert` | Detection Finding (2004) | Create (1) |
 
 `type_uid` is `class_uid * 100 + activity_id`; `time` is Unix milliseconds. The
@@ -177,7 +195,7 @@ Alerts put the rule in `finding_info` and the network/process context in
 
 `format = "cef"` on syslog sinks:
 `CEF:0|NEXKERNEL|NexWarden|<version>|<signature>|<name>|<severity>|<extension>`.
-Signatures are `net:<hook>`, `ot:modbus:<function>`, `proc:exec`, `proc:exit` or the alert rule id.
+Signatures are `net:<hook>`, `ot:modbus:<function>`, `proc:exec`, `proc:exit`, `sec:<action>` or the alert rule id.
 Extension keys: `rt`, `src`, `spt`, `dst`, `dpt`, `proto`, `deviceDirection`, `act`,
 `dvchost`, `spid`, `sproc`, `suid`, `suser`, `filePath`, `fileHash`, `externalId`,
 `msg`, `cs1` (identity id), `cs2` (systemd unit), `cs3` (flags), `cs4` (Modbus unit id), `cn1` (Modbus function code). Severity: 10
@@ -186,7 +204,7 @@ critical, 8 high (also Modbus violations), 5 medium (also denies), 3 low, 1 info
 ## Example
 
 ```json
-{"event":"alert","schema_version":"1.1","id":"5f0c1d2e3a4b5c6d-1842","time":"2026-12-04T10:00:00.123456Z",
+{"event":"alert","schema_version":"1.2","id":"5f0c1d2e3a4b5c6d-1842","time":"2026-12-04T10:00:00.123456Z",
  "host":"hmi-01","hook":"connect4","tgid":4242,"ppid":1,"comm":"nginx","exe":"/usr/sbin/nginx",
  "sha256":"…","uid":33,"user":"www-data","unit":"nginx.service","container":null,"partial":false,
  "identity_id":77,"identity":{"exe":"/usr/sbin/nginx","id":77,"…":"…"},"direction":"outbound","family":"inet",

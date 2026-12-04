@@ -38,6 +38,16 @@ pub const EXPECTED: &[(&str, &str, &[Field])] = &[
         "sys_enter_socket",
         &[("family", 16, 8), ("protocol", 32, 8)],
     ),
+    (
+        "syscalls",
+        "sys_enter_ptrace",
+        &[("request", 16, 8), ("pid", 24, 8)],
+    ),
+    ("syscalls", "sys_enter_process_vm_writev", &[("pid", 16, 8)]),
+    // opcode moved between kernels (and the event was renamed in 5.18): found at
+    // load time with `locate`.
+    ("io_uring", "io_uring_submit_req", &[]),
+    ("io_uring", "io_uring_submit_sqe", &[]),
 ];
 
 /// The tracefs mount, preferring the dedicated one.

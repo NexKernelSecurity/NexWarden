@@ -57,6 +57,13 @@ pub trait KernelMaps {
     fn usage(&self) -> Vec<crate::metrics::MapUsage> {
         Vec::new()
     }
+    /// Self-check: what in MODE, the active policy bank or IDENTITY differs from
+    /// what the agent wrote (someone else wrote the maps).
+    fn verify(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The process exited: forget what was written for it.
+    fn forget(&mut self, _tgid: u32) {}
 }
 
 /// Result of classifying one process.
@@ -144,7 +151,9 @@ impl Classifier {
     /// Writes `IDENTITY[tgid]` when the kernel should learn it: always after an exec
     /// (`force`, the kernel just cleared it), otherwise only if the kernel has none
     /// (an operator- or fork-provided identity is never overwritten). Partial and
-    /// inferred identities are not written: the process is gone or unverified.
+    /// inferred identities are not written: the process is gone or unverified. Nor
+    /// is one without a hash (binary too large or unreadable): the kernel never
+    /// learns an identity resting on a path or command name alone.
     ///
     /// The write is bracketed by the record's `/proc` start time: if the pid now
     /// belongs to a different process, the write is undone.
@@ -156,7 +165,7 @@ impl Classifier {
         enricher: &Enricher,
         maps: &mut dyn KernelMaps,
     ) {
-        if c.partial || c.inferred || r.starttime.is_none() {
+        if c.partial || c.inferred || r.starttime.is_none() || c.identity.sha256.is_none() {
             return;
         }
         if !force && maps.identity(r.tgid).is_some_and(|k| k != 0) {
@@ -346,6 +355,14 @@ pub mod tests {
         assert_eq!(maps.ids.get(&10), Some(&4242));
         cl.publish(&r, &c, true, &e, &mut maps);
         assert_eq!(maps.ids.get(&10), Some(&c.id));
+
+        // No hash (too large or unreadable): the identity rests on the path alone,
+        // so the kernel never learns it.
+        maps.ids.clear();
+        let mut unhashed = c.clone();
+        unhashed.identity.sha256 = None;
+        cl.publish(&r, &unhashed, true, &e, &mut maps);
+        assert!(!maps.ids.contains_key(&10));
 
         // Pid reused between enrichment and write: the write is undone.
         maps.ids.clear();

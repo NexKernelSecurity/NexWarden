@@ -229,6 +229,17 @@ async fn elasticsearch_bulk_creates_ecs_documents_by_id() {
 }
 
 #[tokio::test]
+async fn oversized_responses_are_not_buffered() {
+    let mock = Mock::new(|_| (200, "x".repeat(http::MAX_RESPONSE + 1))).await;
+    let cfg = quick(|c: &mut config::ElasticsearchSink| c.url = mock.url());
+    let mut es = http::Elasticsearch::new(&cfg).unwrap();
+    match es.send(&[ev(1)], &SinkStats::default()).await {
+        Err(SendError::Retry(m)) => assert!(m.contains("response larger"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn elasticsearch_throttling_is_retried() {
     let mock = Mock::new(|_| {
         (

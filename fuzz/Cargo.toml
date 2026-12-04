@@ -1,4 +1,5 @@
-# Fuzz targets (cargo-fuzz, needs nightly): cargo +nightly fuzz run mbap
+# Fuzz targets (cargo-fuzz, needs nightly): cargo +nightly fuzz run <mbap|policy|event|config>
+# The agent's eBPF object is not needed: AYA_BUILD_SKIP=1.
 # Its own workspace, so the main build, clippy and cargo deny never see libfuzzer.
 [package]
 name = "nexwarden-fuzz"
@@ -13,10 +14,33 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 nexwarden-common = { path = "../nexwarden-common" }
+nexwarden-policy = { path = "../nexwarden-policy" }
+nexwarden-agent = { path = "../nexwarden-agent" }
 
 [[bin]]
 name = "mbap"
 path = "fuzz_targets/mbap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "event"
+path = "fuzz_targets/event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
 test = false
 doc = false
 bench = false

@@ -82,18 +82,24 @@ metrics! {
     would_denies,
     /// Alerts raised by the built-in detections.
     alerts_raised,
+    /// Routine events left out of stdout and the sinks by `[limits] events_per_second`.
+    events_sampled,
+    /// Self-check failures (tamper alerts, before suppression).
+    tamper_detected,
 }
 
 /// Event types counted in `nexwarden_events_total`: exec, exit, one per hook,
-/// modbus, unknown.
-pub const EVENT_TYPES: usize = 14;
+/// modbus, security, unknown.
+pub const EVENT_TYPES: usize = 15;
 
 /// Slot of an exec event.
 pub const SLOT_EXEC: usize = 0;
 /// Slot of an exit event.
 pub const SLOT_EXIT: usize = 1;
 /// Slot of an inspected Modbus frame.
-pub const SLOT_MODBUS: usize = EVENT_TYPES - 2;
+pub const SLOT_MODBUS: usize = 12;
+/// Slot of a security event.
+pub const SLOT_SECURITY: usize = 13;
 
 /// Slot of a network event from `hook`.
 pub fn hook_slot(hook: u8) -> usize {
@@ -110,6 +116,7 @@ pub fn slot_name(slot: usize) -> &'static str {
         SLOT_EXEC => "exec",
         SLOT_EXIT => "exit",
         SLOT_MODBUS => "modbus",
+        SLOT_SECURITY => "security",
         s if s < SLOT_MODBUS => crate::events::hook_name((s - 1) as u8),
         _ => "unknown",
     }
@@ -205,6 +212,6 @@ mod tests {
         let s = m.snapshot();
         assert_eq!(s["channel_dropped"], 1);
         assert_eq!(s["kernel_dropped"], 7);
-        assert_eq!(s.as_object().map(|o| o.len()), Some(24));
+        assert_eq!(s.as_object().map(|o| o.len()), Some(26));
     }
 }

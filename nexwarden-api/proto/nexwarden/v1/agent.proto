@@ -240,6 +240,9 @@ message ApplyPolicyRequest {
   string source = 2;
   // Validate and compile only.
   bool dry_run = 3;
+  // Minisign signature of `yaml` (the .minisig file's contents). Required when
+  // the agent has `policy.trusted_keys`; the policy must then be one file.
+  string signature = 4;
 }
 
 message ApplyPolicyResponse {
