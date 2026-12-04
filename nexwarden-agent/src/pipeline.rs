@@ -18,15 +18,18 @@ use std::{
 };
 
 use nexwarden_common::{ConnectEvent, direction, family, flags, hook, verdict};
+use nexwarden_policy::identity::AGENT_IDENTITY;
 use serde_json::{Value, json};
 
 use crate::{
     api::Command,
     cache::BoundedMap,
     config::Config,
+    detect::{Detector, Facts, Hit},
     dns,
     enrich::{Enricher, ProcessRecord, Snapshot},
     events::{self, Clock, Event},
+    export::{Exporter, schema},
     identity::{Classified, Classifier, KernelMaps},
     metrics::Metrics,
     policy::Engine,
@@ -110,6 +113,14 @@ pub struct Pipeline<M: KernelMaps> {
     /// During the startup scan: publish IDENTITY only after one policy install.
     deferred: Option<Vec<u32>>,
     install_pending: bool,
+    exporter: Exporter,
+    detector: Detector,
+    /// Host name stamped on events.
+    host: String,
+    /// Random per run: event ids are `<run>-<seq>`.
+    run_id: u64,
+    seq: u64,
+    last_map_usage: Option<Instant>,
 }
 
 impl<M: KernelMaps> Pipeline<M> {
@@ -133,6 +144,15 @@ impl<M: KernelMaps> Pipeline<M> {
             live: None,
             deferred: None,
             install_pending: false,
+            exporter: Exporter::default(),
+            detector: Detector::new(&cfg.alerts),
+            host: crate::export::hostname(&cfg.enrich.host_root),
+            run_id: {
+                use std::hash::BuildHasher as _;
+                std::collections::hash_map::RandomState::new().hash_one(std::process::id())
+            },
+            seq: 0,
+            last_map_usage: None,
             procs: BoundedMap::new(entries),
             known_ids: BoundedMap::new(entries),
             cfg,
@@ -157,6 +177,12 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Feeds DNS answers (resolver and sniffer) into the policy engine and store.
     pub fn with_dns(mut self, rx: Receiver<dns::Update>) -> Self {
         self.dns_rx = Some(rx);
+        self
+    }
+
+    /// Export sinks (see `export::start`).
+    pub fn with_export(mut self, exporter: Exporter) -> Self {
+        self.exporter = exporter;
         self
     }
 
@@ -207,6 +233,7 @@ impl<M: KernelMaps> Pipeline<M> {
     /// file (re-read on every reload).
     pub fn set_config(&mut self, cfg: Arc<Config>) {
         self.enricher.set_config(&cfg.enrich);
+        self.detector.set_config(&cfg.alerts);
         self.engine.set_mode(&cfg, &mut self.maps);
         self.cfg = cfg;
         self.load_policy();
@@ -259,8 +286,10 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Enrich + Classify for one process, cached until it exits.
     fn process(&mut self, tgid: u32, kernel: &Snapshot, after_exec: bool) -> Arc<Entry> {
         if !after_exec && let Some(e) = self.procs.get(&tgid) {
+            Metrics::inc(&self.metrics.process_cache_hits);
             return Arc::clone(e);
         }
+        Metrics::inc(&self.metrics.process_cache_misses);
         let record = self.enricher.enrich(tgid, kernel);
         if record.partial {
             Metrics::inc(&self.metrics.enrich_partial);
@@ -297,8 +326,10 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Runs one event through all stages.
     pub fn handle(&mut self, ev: &Event) {
         Metrics::inc(&self.metrics.events_processed);
+        let mut alerts = Vec::new();
         let line = match ev {
             Event::Exec(e) => {
+                Metrics::inc(&self.metrics.labeled.events[crate::metrics::SLOT_EXEC]);
                 let i = &e.info;
                 let snap = Snapshot {
                     ppid: i.ppid,
@@ -308,14 +339,21 @@ impl<M: KernelMaps> Pipeline<M> {
                     filename: Some(events::cstr(&i.filename)),
                 };
                 let entry = self.process(e.hdr.tgid, &snap, true);
-                self.wants_output()
-                    .then(|| self.exec_json(e.hdr.ts_ns, &entry))
+                (self.wants_output() || self.exporter.wants("exec", false)).then(|| {
+                    let v = self.exec_json(e.hdr.ts_ns, &entry);
+                    self.stamp(v)
+                })
             }
             Event::Exit(e) => {
+                Metrics::inc(&self.metrics.labeled.events[crate::metrics::SLOT_EXIT]);
                 self.procs.remove(&e.hdr.tgid);
-                self.wants_output().then(|| json!({ "event": "exit", "time": self.clock.format(e.hdr.ts_ns), "tgid": e.hdr.tgid, "comm": events::comm(&e.comm) }))
+                (self.wants_output() || self.exporter.wants("exit", false)).then(|| {
+                    let v = json!({ "event": "exit", "time": self.clock.format(e.hdr.ts_ns), "tgid": e.hdr.tgid, "comm": events::comm(&e.comm) });
+                    self.stamp(v)
+                })
             }
             Event::Connect(c) => {
+                Metrics::inc(&self.metrics.labeled.events[crate::metrics::hook_slot(c.hook)]);
                 let tgid = c.hdr.tgid;
                 let entry = (tgid != 0).then(|| {
                     let snap = self.maps.process(tgid).unwrap_or_else(|| Snapshot {
@@ -328,21 +366,114 @@ impl<M: KernelMaps> Pipeline<M> {
                 if matches!(c.hook, hook::RECVMSG4 | hook::RECVMSG6) {
                     self.dns_read(c, entry.as_deref());
                 }
+                // Before evaluate: novelty means "not counted before this event".
+                let hits = self.detect(c, entry.as_deref());
                 self.evaluate(c, entry.as_deref());
-                (self.wants_output() || self.has_subscribers()).then(|| {
+                let decision = c.verdict == verdict::DENY
+                    || c.flags & (flags::WOULD_DENY | flags::AUDIT_RULE) != 0;
+                let wanted = self.wants_output()
+                    || self.has_subscribers()
+                    || self.exporter.wants("connect", decision)
+                    || !hits.is_empty();
+                wanted.then(|| {
                     let v = self.connect_json(c, entry.as_deref());
+                    let v = self.stamp(v);
                     if let Some(tx) = &self.live {
                         let _ = tx.send(Arc::new(v.clone()));
+                    }
+                    for h in &hits {
+                        alerts.push(self.alert_json(&v, h));
                     }
                     v
                 })
             }
         };
-        if let Some(line) = line
-            && self.wants_output()
-        {
-            self.emit(&line);
+        if let Some(line) = line {
+            self.publish(&line);
         }
+        for a in alerts {
+            self.publish(&a);
+        }
+    }
+
+    /// Sink stage for one native event: stdout and the export sinks.
+    fn publish(&mut self, v: &Value) {
+        if self.wants_output() {
+            self.emit(v);
+        }
+        self.exporter.publish(v);
+    }
+
+    /// Adds the fields every exported event has: schema version, id, host.
+    fn stamp(&mut self, mut v: Value) -> Value {
+        self.seq += 1;
+        v["schema_version"] = schema::SCHEMA_VERSION.into();
+        v["id"] = format!("{:016x}-{}", self.run_id, self.seq).into();
+        v["host"] = self.host.as_str().into();
+        v
+    }
+
+    /// The built-in detections for one network event.
+    fn detect(&mut self, c: &ConnectEvent, entry: Option<&Entry>) -> Vec<Hit> {
+        let identity = entry
+            .map(|e| e.class.id)
+            .filter(|&id| id != 0)
+            .unwrap_or(c.identity_id);
+        let comm = events::comm(&c.comm);
+        let has_peer = c.direction != direction::NONE;
+        let mut f = Facts {
+            hook: c.hook,
+            direction: c.direction,
+            flags: c.flags,
+            exe: entry.and_then(|e| e.record.exe.as_deref()),
+            comm: entry.map_or(comm.as_str(), |e| e.record.comm.as_str()),
+            identity,
+            remote: has_peer.then(|| std::net::IpAddr::V6(c.remote_addr.into())),
+            remote_port: c.remote_port,
+            local_port: c.local_port,
+            new_flow: false,
+            new_listener: false,
+        };
+        let now_ms = self.clock.unix_ms(c.hdr.ts_ns);
+        if identity != 0 && identity != AGENT_IDENTITY {
+            if self.detector.wants_flow_novelty(&f) {
+                f.new_flow =
+                    flow_key(&self.cfg, c, identity).is_some_and(|k| !self.store.knows_flow(&k));
+            }
+            if self.detector.wants_listener_novelty(&f) {
+                f.new_listener = self.store.add_listener(identity, c.local_port, now_ms);
+            }
+        }
+        let hits = self.detector.check(&f, now_ms);
+        for h in &hits {
+            Metrics::inc(&self.metrics.alerts_raised);
+            if let Ok(mut a) = self.metrics.labeled.alerts.lock() {
+                *a.entry(h.rule).or_insert(0) += 1;
+            }
+            tracing::warn!(
+                rule = h.rule,
+                severity = h.severity,
+                identity = format!("{identity:016x}"),
+                "alert: {}",
+                h.summary
+            );
+        }
+        hits
+    }
+
+    /// An alert: the triggering event's fields plus the rule's.
+    fn alert_json(&mut self, trigger: &Value, h: &Hit) -> Value {
+        let mut a = trigger.clone();
+        a["event"] = "alert".into();
+        a["trigger"] = trigger["hook"].clone();
+        a["trigger_id"] = trigger["id"].clone();
+        a["rule"] = h.rule.into();
+        a["severity"] = h.severity.into();
+        a["summary"] = h.summary.as_str().into();
+        if let Some(i) = &h.indicator {
+            a["indicator"] = i.as_str().into();
+        }
+        self.stamp(a)
     }
 
     /// Evaluate stage, then the store part of the Sink stage.
@@ -361,6 +492,22 @@ impl<M: KernelMaps> Pipeline<M> {
                 Metrics::inc(&self.metrics.flows_unattributed)
             }
             None => {}
+        }
+        let would = c.flags & flags::WOULD_DENY != 0;
+        if c.verdict == verdict::DENY || would {
+            let m = &self.metrics;
+            Metrics::inc(if would { &m.would_denies } else { &m.denies });
+            if let Ok(mut d) = m.labeled.denies.lock() {
+                let exe = entry
+                    .and_then(|e| e.record.exe.as_deref())
+                    .map_or_else(|| events::comm(&c.comm), str::to_owned);
+                d.add(
+                    identity.unwrap_or(0),
+                    &exe,
+                    would,
+                    self.cfg.metrics.max_identity_labels,
+                );
+            }
         }
         if log_decision(&self.cfg, c) {
             let rec = json!({
@@ -430,6 +577,8 @@ impl<M: KernelMaps> Pipeline<M> {
         if has_peer {
             v["local"] = events::endpoint(c.local_addr, c.local_port).into();
             v["remote"] = events::endpoint(c.remote_addr, c.remote_port).into();
+        } else if c.hook == hook::LISTEN {
+            v["local"] = events::endpoint(c.local_addr, c.local_port).into();
         }
         if c.family == family::PACKET {
             v["ethertype"] = format!("0x{:04x}", c.remote_port).into();
@@ -462,6 +611,15 @@ impl<M: KernelMaps> Pipeline<M> {
     /// Commits and prunes when due (`force`: commit now).
     pub fn maintain(&mut self, force: bool) {
         self.sync_gauges();
+        self.detector.refresh_intel(false);
+        let every = Duration::from_secs(self.cfg.metrics.map_usage_interval_secs);
+        if self.cfg.metrics.enabled && self.last_map_usage.is_none_or(|t| t.elapsed() >= every) {
+            self.last_map_usage = Some(Instant::now());
+            let usage = self.maps.usage();
+            if let Ok(mut m) = self.metrics.labeled.maps.lock() {
+                *m = usage;
+            }
+        }
         if force
             || self.store.pending() >= FLUSH_PENDING
             || self.last_flush.elapsed() >= FLUSH_EVERY
@@ -526,7 +684,14 @@ impl<M: KernelMaps> Pipeline<M> {
         let mut cfg_rx = cfg_rx;
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(ev) => self.handle(&ev),
+                Ok(ev) => {
+                    // Never below 0: the reader counts after a successful send.
+                    let _ = self
+                        .metrics
+                        .pipeline_queue
+                        .try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+                    self.handle(&ev);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -715,6 +880,82 @@ mod tests {
         assert_eq!(p.store.flow(&k).unwrap().map(|s| s.count), Some(1));
         assert_eq!(p.store.counts().unwrap(), (1, 1, 1));
         assert_eq!(p.procs.len(), 0);
+    }
+
+    /// Events reach the sinks stamped, alerts fire through the pipeline, and every
+    /// field an exported event carries is documented in docs/EVENTS.md.
+    #[tokio::test]
+    async fn exports_documented_events_and_alerts() {
+        let h = FakeHost::new();
+        h.process(
+            77,
+            1,
+            "sshd",
+            "/usr/sbin/sshd",
+            &["sshd", "-D"],
+            0,
+            "0::/system.slice/ssh.service\n",
+        );
+        h.process(66, 1, "x", "/tmp/x", &["/tmp/x"], 0, "0::/\n");
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("events.jsonl");
+        let mut cfg = Config::default();
+        cfg.agent.state_dir = d.path().to_owned();
+        cfg.sink.file.push(crate::config::FileSink {
+            path: out.clone(),
+            events: vec![
+                crate::config::EventFilter::Exec,
+                crate::config::EventFilter::Exit,
+                crate::config::EventFilter::Connect,
+                crate::config::EventFilter::Alert,
+            ],
+            flush_ms: 1,
+            ..Default::default()
+        });
+        let (exporter, tasks) = crate::export::start(&cfg);
+        // FakeHost's exe links point into its own tempdir, itself under /tmp.
+        let tmp = format!("{}/tmp/", h.root().display());
+        let mut p = pipeline(&h, d.path(), |c| {
+            c.sink.stdout_events = false;
+            c.alerts.temp_paths = vec![tmp];
+        })
+        .with_export(exporter);
+        p.handle(&exec(77, 1, "/usr/sbin/sshd"));
+        p.handle(&connect(77, [203, 0, 113, 7], 4444, flags::WOULD_DENY));
+        p.handle(&exec(66, 1, "/tmp/x"));
+        p.handle(&connect(66, [10, 0, 0, 5], 502, 0));
+        p.handle(&exit(66));
+        drop(p);
+        tasks.join(std::time::Duration::from_secs(5)).await;
+
+        let events: Vec<Value> = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let rules: Vec<&str> = events.iter().filter_map(|e| e["rule"].as_str()).collect();
+        assert_eq!(
+            rules,
+            ["server_first_outbound", "temp_exe_network"],
+            "{events:#?}"
+        );
+        let ids: std::collections::HashSet<&str> =
+            events.iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(ids.len(), events.len(), "ids are unique");
+        assert!(
+            events
+                .iter()
+                .all(|e| e["schema_version"] == schema::SCHEMA_VERSION)
+        );
+        let doc = include_str!("../../docs/EVENTS.md");
+        for e in &events {
+            for k in e.as_object().unwrap().keys() {
+                assert!(
+                    doc.contains(&format!("| `{k}` |")),
+                    "field {k} is not documented in docs/EVENTS.md"
+                );
+            }
+        }
     }
 
     #[test]

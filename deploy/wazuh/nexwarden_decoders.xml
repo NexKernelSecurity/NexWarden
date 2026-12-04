@@ -1,0 +1,12 @@
+<!--
+  NexWarden decoder for Wazuh (deploy/wazuh/README.md).
+  SPDX-License-Identifier: Apache-2.0
+  Copyright 2026 NEXKERNEL
+
+  NexWarden's [[sink.wazuh]] sends "<pri>Mmm dd hh:mm:ss host nexwarden: {json}".
+  The JSON is the native event (docs/EVENTS.md); its fields become data.* in alerts.
+-->
+<decoder name="nexwarden">
+  <program_name>^nexwarden$</program_name>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>

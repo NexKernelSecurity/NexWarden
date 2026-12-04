@@ -99,6 +99,9 @@ pub mod hook {
     pub const RECVMSG4: u8 = 8;
     /// `cgroup/recvmsg6`, as [`RECVMSG4`].
     pub const RECVMSG6: u8 = 9;
+    /// `sock:inet_sock_set_state` CLOSE -> LISTEN: a TCP socket starts listening
+    /// (process context, inside listen()). Observe-only; `local_*` is the listen address.
+    pub const LISTEN: u8 = 10;
 }
 
 /// Traffic direction.

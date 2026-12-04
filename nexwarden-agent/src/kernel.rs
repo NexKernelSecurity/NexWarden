@@ -283,6 +283,35 @@ impl AyaMaps {
 }
 
 impl crate::identity::KernelMaps for AyaMaps {
+    fn usage(&self) -> Vec<crate::metrics::MapUsage> {
+        use aya::maps::IterableMap as _;
+        fn cap(m: &MapData) -> u64 {
+            m.info().map_or(0, |i| u64::from(i.max_entries()))
+        }
+        let mut v = vec![
+            crate::metrics::MapUsage {
+                name: maps::IDENTITY,
+                used: self.identity.keys().filter(Result::is_ok).count() as u64,
+                capacity: cap(self.identity.map()),
+            },
+            crate::metrics::MapUsage {
+                name: maps::PROCESS_TABLE,
+                used: self.table.keys().filter(Result::is_ok).count() as u64,
+                capacity: cap(self.table.map()),
+            },
+        ];
+        for (name, bank) in [maps::POLICY_0, maps::POLICY_1]
+            .into_iter()
+            .zip(&self.banks)
+        {
+            v.push(crate::metrics::MapUsage {
+                name,
+                used: bank.keys().filter(Result::is_ok).count() as u64,
+                capacity: cap(bank.map()),
+            });
+        }
+        v
+    }
     fn identity(&self, tgid: u32) -> Option<u64> {
         self.identity.get(&tgid, 0).ok()
     }

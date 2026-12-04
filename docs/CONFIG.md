@@ -58,6 +58,27 @@ level = "info"                              # tracing filter; RUST_LOG overrides
 
 [sink]
 stdout_events = false                       # one enriched JSON line per event on stdout
+# Export sinks: none by default. Each is a [[sink.<type>]] table of its own (restart);
+# types file, syslog, wazuh, elasticsearch, splunk, otlp, webhook. See docs/EXPORT.md.
+
+[metrics]
+enabled = false                             # restart; Prometheus endpoint at http://<listen>/metrics
+listen = "127.0.0.1:9475"                   # restart; keep it on loopback (or a management interface)
+max_identity_labels = 256                   # identities labelled in nexwarden_denies_total; the rest count as "other"
+map_usage_interval_secs = 30                # how often kernel map usage is counted (it walks the maps)
+
+[alerts]
+# Built-in detections (docs/EVENTS.md, "Alerts"). They run in every mode and never block.
+enabled = true
+disabled_rules = []                         # server_first_outbound, temp_exe_network, new_listener, raw_socket, threat_intel
+# Basenames (or absolute paths) of server binaries whose first outbound connection to a
+# new destination is an alert.
+server_binaries = ["nginx", "apache2", "httpd", "lighttpd", "caddy", "haproxy", "sshd", "postgres", "mysqld", "mariadbd", "redis-server", "mongod", "memcached", "named", "dovecot", "vsftpd", "proftpd", "smbd", "slapd", "php-fpm", "mosquitto", "influxd"]
+temp_paths = ["/tmp/", "/var/tmp/", "/dev/shm/"]   # executables under these (or a memfd) using the network
+# Processes (basename or path) allowed to open raw or packet sockets without an alert.
+raw_socket_allow = ["ping", "ping6", "arping", "traceroute", "dhclient", "dhcpcd", "systemd-networkd", "NetworkManager", "lldpd", "tcpdump", "nexwardend"]
+# threat_intel_file = "/etc/nexwarden/threat-intel.txt"   # one IP or CIDR per line, # comments; reloaded on change
+suppress_secs = 3600                        # the same alert (rule, identity, key) fires at most once per window
 
 [policy]
 # Policy YAML (docs/POLICY.md). Missing file = no policy: nothing is enforced beyond

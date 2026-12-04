@@ -4,7 +4,8 @@ Status:
 - **Kernel side:** implemented. That covers process tracking, socket hooks, the in-kernel decision and event transport.
 - **Daemon (`nexwardend`):** implemented. It enriches, classifies (writing `IDENTITY`), aggregates flows, keeps a decision log, and handles reload, watchdog and fail-open.
 - **Policy:** implemented. YAML policies (docs/POLICY.md) are compiled into the kernel atomically, `dns:` names are resolved and learned, and the `nexwarden` CLI validates, generates and diffs policies through the agent's local API.
-- **Still to come:** remote export and a management plane.
+- **Integration:** implemented. Built-in detections raise alerts in every mode; events and alerts are exported to SIEMs and log pipelines through per-sink queues with a disk spool (docs/EXPORT.md, schema in docs/EVENTS.md), and a Prometheus endpoint exposes metrics.
+- **Still to come:** a management plane.
 
 ```mermaid
 flowchart LR
@@ -31,8 +32,11 @@ flowchart LR
         ENR["Enrich<br/>/proc, SHA-256, tree,<br/>users, unit, container"]
         CLS["Classify<br/>identity_id, writes IDENTITY"]
         EVA["Evaluate<br/>flow key, decision?"]
+        DET["Detect<br/>built-in alert rules"]
         SNK["Sink<br/>redb store, stdout JSON"]
-        RD -- "bounded channel" --> ENR --> CLS --> EVA --> SNK
+        EXS["Export sinks<br/>queue → batch → spool"]
+        RD -- "bounded channel" --> ENR --> CLS --> DET --> EVA --> SNK
+        SNK -- "try_send" --> EXS
     end
 
     RB --> RD
@@ -53,7 +57,7 @@ flowchart LR
 | `nw_recvmsg4`, `nw_recvmsg6` | cgroup `recvmsg4`/`recvmsg6`, UDP from port 53 only | no (never rewrites the address) | Connect (`hook=recvmsg4/6`: the process reading a DNS answer, server and local port) |
 | `nw_sock_create` | cgroup `sock_create` (AF_INET/AF_INET6) | no | Connect (`hook=sock_create`, flags `raw_socket` for SOCK_RAW) |
 | `nw_socket` | tracepoint `syscalls/sys_enter_socket`, AF_PACKET only | no | Connect (`hook=packet_socket`) |
-| `nw_inet_state` | tracepoint `sock/inet_sock_set_state` | no | Connect (`hook=inet_accept`) |
+| `nw_inet_state` | tracepoint `sock/inet_sock_set_state` | no | Connect (`hook=inet_accept`; `hook=listen` with the listening address on CLOSE → LISTEN) |
 
 The cgroup programs attach to `/sys/fs/cgroup` (the cgroup v2 root) through BPF links, so they cover every process on the host, containers included, and coexist with programs others attach (systemd, container runtimes).
 
@@ -120,6 +124,8 @@ How the API reaches the rest of the agent:
 
 ## Events (JSON lines on stdout)
 
+The exported schema (every field, versioning, ECS and OCSF mappings) is in docs/EVENTS.md. This section is about the raw records.
+
 Every record starts with `EventHeader { kind, tgid, ts_ns }`. The agent decodes the fixed-size record, then adds wall time, `exe` and `ppid`:
 
 ```json
@@ -146,7 +152,8 @@ Notes for consumers:
 | Enrich | `enrich/` | `/proc/<pid>`: exe link, SHA-256 of the running binary (cached per device, inode, mtime and size), args (truncated and redacted), uid/gid names from `/etc/passwd` and `/etc/group`, cgroup → systemd unit / container (docker, containerd, CRI-O, podman) / Kubernetes pod, and a parent chain up to 5 levels. If `/proc/<pid>` is gone (short-lived process), the record falls back to the exec-time kernel data and is marked `partial`. |
 | Classify | `identity.rs` | `ProcessIdentity` = (exe, sha256, long-lived `.service` unit, container image); `identity_id` = the first 8 bytes of SHA-256 over a versioned encoding. Writes `IDENTITY[tgid]` after every exec, or on first sight when the kernel has none, and never overwrites an identity that came from an operator or a fork. The write is bracketed by the `/proc` start time, so a reused PID never keeps another process's identity. Partial records reuse the last full identity of the same exe (`inferred`). |
 | Evaluate | `pipeline.rs` | Each connection becomes a flow key: (identity, direction, protocol, remote prefix, port), with the prefix set by `flows.ipv4_prefix`/`ipv6_prefix`. Denies, would-denies and audit-rule matches go to the decision log. |
-| Sink | `store.rs`, `pipeline.rs` | redb store: identities, flows aggregated in memory between commits, and the decision log, with count/age retention. Plus optional JSON lines on stdout. |
+| Detect | `detect.rs` | Built-in alert rules (docs/EVENTS.md, "Alerts") on every network event, in every mode: first outbound destination of a server binary and new listening ports (novelty from the store), executables in temporary paths or memfds, raw sockets, and a threat-intel IP/CIDR file. Repeats are suppressed per (rule, identity, key) in a bounded map. |
+| Sink | `store.rs`, `pipeline.rs` | redb store: identities, flows aggregated in memory between commits, and the decision log, with count/age retention. Plus optional JSON lines on stdout. Every event is stamped with `schema_version`, a unique `id` and `host`, then offered to the export sinks. |
 
 **Caches.** Every cache is a `BoundedMap` with a fixed size (processes, hashes, identities by exe, container metadata), and the store's page cache is capped at 16 MiB. `cargo xtask soak` replays 1.5M warm-up events plus 1M measured events; RSS is checked to be flat (it measured 27,356 KiB at all 11 checkpoints).
 
@@ -162,6 +169,12 @@ Notes for consumers:
 - `keep`: every link is pinned under `<pin_dir>/links`, so programs stay attached in their last mode across crashes and restarts. A restarted agent attaches new links before releasing the old pins, so there is no unprotected gap.
 
 **Trust of `/proc`.** Event tgids are host PIDs. If `<host_root>/proc` belongs to another PID namespace (containers, WSL2), enrichment uses only kernel data, and `IDENTITY` is never written from it.
+
+## Export and metrics
+
+See docs/EXPORT.md. `export/` holds one module per destination behind the `Sink` trait (`send(batch) -> Ok | Retry | Reject`). The pipeline calls `Exporter::publish`, which filters by event type, applies the sink's redaction and `try_send`s into the sink's own bounded queue (full: drop and count). A `Runner` task per sink batches, sends, and on `Retry` appends the batch to a disk spool (`<state_dir>/spool/<sink>`, bounded segments) that it drains oldest first with exponential backoff; while the spool is non-empty new batches go behind it, so order is kept. Sinks that fail to start are skipped: export never stops enforcement.
+
+`prom.rs` serves `GET /metrics` (hand-written HTTP/1.1, loopback by default) from the shared `Metrics` counters, labelled metrics (events by type, denies by identity with a label cap, alerts by rule, kernel map usage) and per-sink stats.
 
 ## Portability (one object, 5.15+)
 

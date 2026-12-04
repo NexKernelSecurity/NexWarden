@@ -1,0 +1,234 @@
+{
+  "__requires": [
+    { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+    { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" },
+    { "type": "panel", "id": "timeseries", "name": "Time series", "version": "" },
+    { "type": "panel", "id": "stat", "name": "Stat", "version": "" },
+    { "type": "panel", "id": "bargauge", "name": "Bar gauge", "version": "" },
+    { "type": "panel", "id": "table", "name": "Table", "version": "" }
+  ],
+  "title": "NexWarden",
+  "uid": "nexwarden",
+  "description": "NexWarden agent: events, denies, alerts, pipeline health, kernel maps and export sinks.",
+  "tags": ["nexwarden", "security", "ebpf"],
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      },
+      {
+        "name": "instance",
+        "label": "Host",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": { "query": "label_values(nexwarden_build_info, instance)", "refId": "instance" },
+        "definition": "label_values(nexwarden_build_info, instance)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row", "title": "Overview", "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "id": 1, "panels": []
+    },
+    {
+      "type": "stat", "title": "Mode", "id": 2,
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "nexwarden_mode{instance=~\"$instance\"} == 1", "legendFormat": "{{instance}}: {{mode}}", "instant": true }],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "/^mode$/", "values": false }, "textMode": "value_and_name", "colorMode": "background" },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "blue" } }, "overrides": [] },
+      "transformations": [{ "id": "labelsToFields", "options": {} }]
+    },
+    {
+      "type": "stat", "title": "Events / s", "id": 3,
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum(rate(nexwarden_events_total{instance=~\"$instance\"}[$__rate_interval]))" }],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "graphMode": "area" },
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "Denies (range)", "id": 4,
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum(increase(nexwarden_denies_total{instance=~\"$instance\", verdict=\"deny\"}[$__range]))", "instant": true }],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "Alerts (range)", "id": 5,
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum(increase(nexwarden_alerts_total{instance=~\"$instance\"}[$__range]))", "instant": true }],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "Policy", "id": 6,
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "max(nexwarden_policy_generation{instance=~\"$instance\"})", "legendFormat": "generation", "instant": true },
+        { "refId": "B", "expr": "max(nexwarden_policy_version{instance=~\"$instance\"})", "legendFormat": "version", "instant": true },
+        { "refId": "C", "expr": "sum(nexwarden_policy_entries{instance=~\"$instance\"})", "legendFormat": "entries", "instant": true }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "textMode": "value_and_name" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "Health", "id": 7,
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "max(nexwarden_policy_error{instance=~\"$instance\"})", "legendFormat": "policy error", "instant": true },
+        { "refId": "B", "expr": "count(nexwarden_sink_up{instance=~\"$instance\"} == 0) or vector(0)", "legendFormat": "sinks down", "instant": true }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "textMode": "value_and_name", "colorMode": "background" },
+      "fieldConfig": { "defaults": { "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "type": "row", "title": "Activity", "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }, "id": 10, "panels": []
+    },
+    {
+      "type": "timeseries", "title": "Events per second by type", "id": 11,
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum by (type) (rate(nexwarden_events_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{type}}" }],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "stacking": { "mode": "normal" }, "fillOpacity": 20 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Alerts by rule", "id": 12,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum by (rule) (increase(nexwarden_alerts_total{instance=~\"$instance\"}[$__rate_interval])) > 0", "legendFormat": "{{rule}}" }],
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 60, "stacking": { "mode": "normal" } } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Denies per second by identity (top 10)", "id": 13,
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "topk(10, sum by (exe, identity, verdict) (rate(nexwarden_denies_total{instance=~\"$instance\"}[$__rate_interval]))) > 0", "legendFormat": "{{exe}} ({{verdict}})" }],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "type": "table", "title": "Denies by identity (range)", "id": 14,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sort_desc(sum by (instance, identity, exe, verdict) (increase(nexwarden_denies_total{instance=~\"$instance\"}[$__range]))) > 0", "format": "table", "instant": true }],
+      "transformations": [{ "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": { "Value": "count" } } }],
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] }
+    },
+    {
+      "type": "row", "title": "Pipeline", "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 }, "id": 20, "panels": []
+    },
+    {
+      "type": "timeseries", "title": "Dropped events", "id": 21,
+      "description": "Ring buffer: the kernel could not write (the agent fell behind). Pipeline: the queue between the reader and the pipeline was full. Both should stay at 0.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(nexwarden_ringbuf_dropped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "ring buffer" },
+        { "refId": "B", "expr": "sum(rate(nexwarden_pipeline_dropped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "pipeline queue" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "color": { "mode": "palette-classic" } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Pipeline queue depth", "id": 22,
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "max by (instance) (nexwarden_pipeline_queue_depth{instance=~\"$instance\"})", "legendFormat": "{{instance}} depth" },
+        { "refId": "B", "expr": "max by (instance) (nexwarden_pipeline_queue_capacity{instance=~\"$instance\"})", "legendFormat": "{{instance}} capacity" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [{ "matcher": { "id": "byRegexp", "options": ".*capacity" }, "properties": [{ "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } }] }] }
+    },
+    {
+      "type": "timeseries", "title": "Enrichment cache hit rate", "id": 23,
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum by (cache) (rate(nexwarden_enrich_cache_hits_total{instance=~\"$instance\"}[$__rate_interval])) / (sum by (cache) (rate(nexwarden_enrich_cache_hits_total{instance=~\"$instance\"}[$__rate_interval])) + sum by (cache) (rate(nexwarden_enrich_cache_misses_total{instance=~\"$instance\"}[$__rate_interval])))", "legendFormat": "{{cache}}" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 }, "overrides": [] }
+    },
+    {
+      "type": "bargauge", "title": "Kernel map usage", "id": 24,
+      "description": "Entries in use over max_entries. IDENTITY and PROCESS_TABLE are LRU maps (evict when full); a full POLICY bank cannot take a larger policy.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "max by (map) (nexwarden_map_entries{instance=~\"$instance\"} / nexwarden_map_capacity{instance=~\"$instance\"})", "legendFormat": "{{map}}", "instant": true }],
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.7 }, { "color": "red", "value": 0.9 }] } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Policy generation", "id": 25,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "nexwarden_policy_generation{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }],
+      "fieldConfig": { "defaults": { "decimals": 0, "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter" } }, "overrides": [] }
+    },
+    {
+      "type": "row", "title": "Export sinks", "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 }, "id": 30, "panels": []
+    },
+    {
+      "type": "timeseries", "title": "Delivered events per second", "id": 31,
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 40 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum by (sink, type) (rate(nexwarden_sink_sent_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} ({{type}})" }],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Sink up", "id": 32,
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 40 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "min by (sink) (nexwarden_sink_up{instance=~\"$instance\"})", "legendFormat": "{{sink}}" }],
+      "fieldConfig": { "defaults": { "min": 0, "max": 1, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Spool size", "id": 33,
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 40 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "sum by (sink) (nexwarden_sink_spool_bytes{instance=~\"$instance\"})", "legendFormat": "{{sink}}" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Lost or rejected events", "id": 34,
+      "description": "Should stay at 0: queue full, spool full (or disabled while down), or rejected by the destination.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 48 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (sink) (rate(nexwarden_sink_queue_dropped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} queue full" },
+        { "refId": "B", "expr": "sum by (sink) (rate(nexwarden_sink_spool_dropped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} spool full" },
+        { "refId": "C", "expr": "sum by (sink) (rate(nexwarden_sink_rejected_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} rejected" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Sink queue depth and retries", "id": 35,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 48 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (sink) (nexwarden_sink_queue_depth{instance=~\"$instance\"}) / sum by (sink) (nexwarden_sink_queue_capacity{instance=~\"$instance\"})", "legendFormat": "{{sink}} queue fill" },
+        { "refId": "B", "expr": "sum by (sink) (rate(nexwarden_sink_failures_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} failed sends/s" },
+        { "refId": "C", "expr": "sum by (sink) (rate(nexwarden_sink_spooled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{sink}} spooled/s" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [{ "matcher": { "id": "byRegexp", "options": ".*queue fill" }, "properties": [{ "id": "unit", "value": "percentunit" }] }] }
+    }
+  ]
+}

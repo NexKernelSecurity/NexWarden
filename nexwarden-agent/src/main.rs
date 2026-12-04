@@ -18,15 +18,18 @@ mod api;
 mod audit;
 mod cache;
 mod config;
+mod detect;
 mod dns;
 mod enrich;
 mod events;
+mod export;
 mod identity;
 mod kernel;
 mod metrics;
 mod ops;
 mod pipeline;
 mod policy;
+mod prom;
 mod store;
 mod tracefs;
 mod versions;
@@ -179,7 +182,7 @@ async fn reader(
                         continue;
                     };
                     match tx.try_send(ev) {
-                        Ok(()) => {}
+                        Ok(()) => Metrics::inc(&metrics.pipeline_queue),
                         Err(TrySendError::Full(_)) => Metrics::inc(&metrics.channel_dropped),
                         Err(TrySendError::Disconnected(_)) => return,
                     }
@@ -229,6 +232,17 @@ async fn run(
     let api_group = api::group_gid(std::path::Path::new("/etc/group"), nexwarden_api::GROUP);
     let api_listener = api::bind(&cfg.api.socket, api_group)
         .with_context(|| format!("API socket {}", cfg.api.socket.display()))?;
+    let prom_listener = if cfg.metrics.enabled {
+        let l = std::net::TcpListener::bind(cfg.metrics.listen)
+            .with_context(|| format!("metrics endpoint {}", cfg.metrics.listen))?;
+        l.set_nonblocking(true)?;
+        if !cfg.metrics.listen.ip().is_loopback() {
+            warn!(listen = %cfg.metrics.listen, "the metrics endpoint is reachable from the network without authentication");
+        }
+        Some(tokio::net::TcpListener::from_std(l)?)
+    } else {
+        None
+    };
     let dropped = ops::drop_caps(&needs).context("dropping capabilities")?;
     info!(kernel = %format!("{}.{}", kv.0, kv.1), dropped = ?dropped, kept = ?needs.iter().filter(|n| n.at_runtime).map(|n| n.cap).collect::<Vec<_>>(), "capabilities reduced to the runtime set");
 
@@ -301,6 +315,18 @@ async fn run(
         admin_uid: 0,
     };
     api::serve(api_listener, api_shared)?;
+    let (exporter, sink_tasks) = export::start(&cfg);
+    if let Some(l) = prom_listener {
+        let sources = prom::Sources {
+            metrics: Arc::clone(&metrics),
+            policy: Arc::clone(&engine.status),
+            sinks: exporter.stats(),
+            cfg: cfg_rx.clone(),
+            queue_capacity: cfg.agent.channel_capacity,
+        };
+        info!(listen = %cfg.metrics.listen, "Prometheus metrics at /metrics");
+        tokio::spawn(prom::serve(l, sources));
+    }
 
     let pipeline = {
         let enricher = enrich::Enricher::new(&cfg.enrich, trusted);
@@ -319,7 +345,8 @@ async fn run(
         )
         .with_agent_pid(agent_pid)
         .with_dns(dns_rx)
-        .with_api(cmd_rx, live_tx);
+        .with_api(cmd_rx, live_tx)
+        .with_export(exporter);
         let (hb, scan) = (Arc::clone(&heartbeat), cfg.enrich.startup_scan);
         std::thread::Builder::new()
             .name("pipeline".into())
@@ -352,6 +379,7 @@ async fn run(
     let metrics_every = Duration::from_secs(cfg.agent.metrics_interval_secs.max(1));
     let mut metrics_tick = tokio::time::interval(metrics_every);
     metrics_tick.tick().await;
+    let mut gauge_tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             r = tokio::signal::ctrl_c() => { r?; info!("SIGINT"); break; }
@@ -367,6 +395,7 @@ async fn run(
                     warn!(?age, reader_alive = !reader.is_finished(), "pipeline stalled: withholding watchdog ping");
                 }
             }
+            _ = gauge_tick.tick() => Metrics::set(&metrics.kernel_dropped, kernel_drops(&drops)),
             _ = metrics_tick.tick() => {
                 Metrics::set(&metrics.kernel_dropped, kernel_drops(&drops));
                 if cfg.agent.metrics_interval_secs > 0 {
@@ -393,6 +422,8 @@ async fn run(
         Ok(_) => error!("pipeline thread panicked"),
         Err(_) => warn!("pipeline did not finish within 15s; exiting anyway"),
     }
+    // The pipeline dropped the exporter: sinks flush (or spool) and stop.
+    sink_tasks.join(Duration::from_secs(5)).await;
     Metrics::set(&metrics.kernel_dropped, kernel_drops(&drops));
     info!(metrics = %metrics.snapshot(), "final metrics");
     k.shutdown(&cfg);

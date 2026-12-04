@@ -652,6 +652,31 @@ fn try_inet_state(ctx: &TracePointContext) -> Result<(), i64> {
             comm: current_comm(),
         };
         let _ = LISTENERS.insert(&key, &l, 0);
+        // SAFETY (reads): offsets inside the record (layout verified by userspace).
+        let fam: u16 = unsafe { ctx.read_at(ISS_FAMILY) }.map_err(|e| e as i64)?;
+        let local = if fam == AF_INET {
+            let s: [u8; 4] = unsafe { ctx.read_at(ISS_SADDR) }.map_err(|e| e as i64)?;
+            ipv4_mapped(s)
+        } else {
+            unsafe { ctx.read_at(ISS_SADDR_V6) }.map_err(|e| e as i64)?
+        };
+        let flow = Flow {
+            protocol: proto::TCP,
+            direction: direction::NONE,
+            port: 0,
+            addr: [0; 16],
+        };
+        observe(
+            l.tgid,
+            l.uid,
+            l.cgroup_id,
+            l.comm,
+            hook::LISTEN,
+            fam as u8,
+            flow,
+            (local, sport),
+            0,
+        );
         return Ok(());
     }
     if old == TCP_LISTEN && new == TCP_CLOSE {

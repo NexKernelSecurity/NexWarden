@@ -12,6 +12,8 @@
 //! - `identities`: identity_id -> JSON { identity, first_seen_ms }
 //! - `flows`: FlowKey (29 bytes) -> count, first_seen_ms, last_seen_ms (24 bytes)
 //! - `decisions`: (ts_ns << 32 | seq) -> JSON decision record
+//! - `names`: address -> last_seen_ms + DNS name
+//! - `listeners`: identity + TCP port -> last_seen_ms (the `new_listener` detection)
 //!
 //! Writes are buffered and committed in batches; flows are aggregated in memory
 //! between commits, so a burst of identical connections is one row update.
@@ -38,6 +40,10 @@ const FLOWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("flows");
 const DECISIONS: TableDefinition<u128, &[u8]> = TableDefinition::new("decisions");
 /// DNS answers seen: address (16 bytes) -> last_seen_ms (8 bytes BE) + name.
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
+/// Ports an identity listened on: identity (8 BE) + port (2 BE) -> last_seen_ms (8 BE).
+const LISTENERS: TableDefinition<&[u8], u64> = TableDefinition::new("listeners");
+/// Listeners kept (least recently seen evicted first).
+const MAX_LISTENERS: u64 = 100_000;
 /// DNS answers kept (least recently seen evicted first).
 const MAX_NAMES: u64 = 100_000;
 const SCHEMA: u64 = 1;
@@ -141,6 +147,7 @@ pub struct Store {
     flows: HashMap<FlowKey, FlowStats>,
     decisions: Vec<(u128, Vec<u8>)>,
     identities: Vec<(u64, Vec<u8>)>,
+    listeners: HashMap<(u64, u16), u64>,
     seq: u32,
 }
 
@@ -178,6 +185,7 @@ impl Store {
             txn.open_table(FLOWS)?;
             txn.open_table(DECISIONS)?;
             txn.open_table(NAMES)?;
+            txn.open_table(LISTENERS)?;
         }
         txn.commit()?;
         Ok(Self {
@@ -186,13 +194,18 @@ impl Store {
             flows: HashMap::new(),
             decisions: Vec::new(),
             identities: Vec::new(),
+            listeners: HashMap::new(),
             seq: 0,
         })
     }
 
     /// Records buffered since the last commit.
     pub fn pending(&self) -> usize {
-        self.flows.len() + self.decisions.len() + self.identities.len() + self.names.len()
+        self.flows.len()
+            + self.decisions.len()
+            + self.identities.len()
+            + self.names.len()
+            + self.listeners.len()
     }
 
     /// Records a new identity (kept if already stored).
@@ -211,6 +224,38 @@ impl Store {
             .entry(key)
             .and_modify(|s| s.merge(&one))
             .or_insert(one);
+    }
+
+    /// Whether a flow was ever counted (pending or stored).
+    pub fn knows_flow(&self, key: &FlowKey) -> bool {
+        if self.flows.contains_key(key) {
+            return true;
+        }
+        let stored = || -> Result<bool, redb::Error> {
+            Ok(self
+                .db
+                .begin_read()?
+                .open_table(FLOWS)?
+                .get(key.bytes().as_slice())?
+                .is_some())
+        };
+        stored().unwrap_or(true) // on a read error, assume known: no alert storm
+    }
+
+    /// Records that `identity` listens on TCP `port`; true if it never did before.
+    pub fn add_listener(&mut self, identity: u64, port: u16, at_ms: u64) -> bool {
+        let stored = || -> Result<bool, redb::Error> {
+            let k = listener_key(identity, port);
+            Ok(self
+                .db
+                .begin_read()?
+                .open_table(LISTENERS)?
+                .get(k.as_slice())?
+                .is_some())
+        };
+        let known = self.listeners.contains_key(&(identity, port)) || stored().unwrap_or(true);
+        self.listeners.insert((identity, port), at_ms);
+        !known
     }
 
     /// Records that `name` resolved to `addr`.
@@ -259,6 +304,10 @@ impl Store {
             let mut t = txn.open_table(DECISIONS)?;
             for (k, json) in self.decisions.drain(..) {
                 t.insert(k, json.as_slice())?;
+            }
+            let mut t = txn.open_table(LISTENERS)?;
+            for ((id, port), at) in self.listeners.drain() {
+                t.insert(listener_key(id, port).as_slice(), at)?;
             }
             let mut t = txn.open_table(NAMES)?;
             for (addr, (name, at)) in self.names.drain() {
@@ -321,6 +370,23 @@ impl Store {
             }
             pruned.decisions = before - t.len()?;
 
+            // Listeners age out with flows, and are capped.
+            let mut t = txn.open_table(LISTENERS)?;
+            let cutoff = now_ms.saturating_sub(u64::from(flows.max_age_days) * DAY_MS);
+            t.retain(|_, last| last >= cutoff)?;
+            let len = t.len()?;
+            if len > MAX_LISTENERS {
+                let mut by_age: Vec<(u64, Vec<u8>)> = t
+                    .iter()?
+                    .filter_map(|e| e.ok())
+                    .map(|(k, v)| (v.value(), k.value().to_vec()))
+                    .collect();
+                by_age.sort_unstable_by_key(|(last, _)| *last);
+                for (_, k) in by_age.iter().take((len - MAX_LISTENERS) as usize) {
+                    t.remove(k.as_slice())?;
+                }
+            }
+
             // DNS answers age out with flows, and are capped.
             let mut t = txn.open_table(NAMES)?;
             let cutoff = now_ms.saturating_sub(u64::from(flows.max_age_days) * DAY_MS);
@@ -360,6 +426,13 @@ impl Store {
         Ok(t.get(key.bytes().as_slice())?
             .and_then(|v| FlowStats::from_bytes(v.value())))
     }
+}
+
+fn listener_key(identity: u64, port: u16) -> [u8; 10] {
+    let mut k = [0u8; 10];
+    k[..8].copy_from_slice(&identity.to_be_bytes());
+    k[8..].copy_from_slice(&port.to_be_bytes());
+    k
 }
 
 fn name_last(v: &[u8]) -> u64 {

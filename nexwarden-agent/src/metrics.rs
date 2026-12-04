@@ -4,7 +4,13 @@
 //! Lock-free counters shared by the reader task, the pipeline and the main loop,
 //! logged periodically as one structured `metrics` line.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
 
 macro_rules! metrics {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -12,6 +18,8 @@ macro_rules! metrics {
         #[derive(Default, Debug)]
         pub struct Metrics {
             $($(#[$doc])* pub $name: AtomicU64,)*
+            /// Labelled metrics (Prometheus only).
+            pub labeled: Labeled,
         }
 
         impl Metrics {
@@ -62,6 +70,111 @@ metrics! {
     store_pruned,
     /// Event lines that could not be written to stdout.
     output_errors,
+    /// Process cache hits (connections of already classified processes).
+    process_cache_hits,
+    /// Process cache misses (enrichment and classification ran).
+    process_cache_misses,
+    /// Events waiting between the ring buffer reader and the pipeline (gauge).
+    pipeline_queue,
+    /// Denied connections.
+    denies,
+    /// Connections enforce mode would deny (audit, learn).
+    would_denies,
+    /// Alerts raised by the built-in detections.
+    alerts_raised,
+}
+
+/// Event types counted in `nexwarden_events_total`: exec, exit, then one per hook.
+pub const EVENT_TYPES: usize = 13;
+
+/// Slot of an exec event.
+pub const SLOT_EXEC: usize = 0;
+/// Slot of an exit event.
+pub const SLOT_EXIT: usize = 1;
+
+/// Slot of a network event from `hook`.
+pub fn hook_slot(hook: u8) -> usize {
+    if (1..=10).contains(&hook) {
+        1 + usize::from(hook)
+    } else {
+        EVENT_TYPES - 1
+    }
+}
+
+/// Label of a slot.
+pub fn slot_name(slot: usize) -> &'static str {
+    match slot {
+        SLOT_EXEC => "exec",
+        SLOT_EXIT => "exit",
+        s if s < EVENT_TYPES - 1 => crate::events::hook_name((s - 1) as u8),
+        _ => "unknown",
+    }
+}
+
+/// Usage of one kernel map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapUsage {
+    /// Map name.
+    pub name: &'static str,
+    /// Entries in use.
+    pub used: u64,
+    /// `max_entries`.
+    pub capacity: u64,
+}
+
+/// Denies per identity, with a bounded number of labels.
+#[derive(Debug, Default)]
+pub struct Denies {
+    by_identity: HashMap<u64, (String, u64, u64)>,
+    other: (u64, u64),
+}
+
+impl Denies {
+    /// Counts one deny (`would`: enforce mode would deny) of `identity`, keeping at
+    /// most `max` identities; the rest count as `other`.
+    pub fn add(&mut self, identity: u64, exe: &str, would: bool, max: usize) {
+        let slot = if self.by_identity.contains_key(&identity) || self.by_identity.len() < max {
+            let e = self
+                .by_identity
+                .entry(identity)
+                .or_insert_with(|| (exe.to_owned(), 0, 0));
+            (&mut e.1, &mut e.2)
+        } else {
+            (&mut self.other.0, &mut self.other.1)
+        };
+        if would {
+            *slot.1 += 1;
+        } else {
+            *slot.0 += 1;
+        }
+    }
+
+    /// (identity id or "other", exe, denies, would-denies).
+    pub fn rows(&self) -> Vec<(String, String, u64, u64)> {
+        let mut v: Vec<_> = self
+            .by_identity
+            .iter()
+            .map(|(id, (exe, d, w))| (format!("{id:016x}"), exe.clone(), *d, *w))
+            .collect();
+        v.sort();
+        if self.other != (0, 0) {
+            v.push(("other".into(), String::new(), self.other.0, self.other.1));
+        }
+        v
+    }
+}
+
+/// Labelled metrics, exposed on the Prometheus endpoint only.
+#[derive(Debug, Default)]
+pub struct Labeled {
+    /// Events by type (see [`slot_name`]).
+    pub events: [AtomicU64; EVENT_TYPES],
+    /// Denies by identity.
+    pub denies: Mutex<Denies>,
+    /// Alerts by rule.
+    pub alerts: Mutex<BTreeMap<&'static str, u64>>,
+    /// Kernel map usage, refreshed periodically by the pipeline.
+    pub maps: Mutex<Vec<MapUsage>>,
 }
 
 impl Metrics {
@@ -88,6 +201,6 @@ mod tests {
         let s = m.snapshot();
         assert_eq!(s["channel_dropped"], 1);
         assert_eq!(s["kernel_dropped"], 7);
-        assert_eq!(s.as_object().map(|o| o.len()), Some(18));
+        assert_eq!(s.as_object().map(|o| o.len()), Some(24));
     }
 }

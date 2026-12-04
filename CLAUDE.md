@@ -14,7 +14,7 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 |---|---|---|---|
 | `nexwarden-ebpf` | `#![no_std]` bin `nexwarden-ebpf`, `bpfel-unknown-none` | GPL-2.0-only OR MIT | Kernel-side programs. Declares `"Dual MIT/GPL"` in the `license` section. |
 | `nexwarden-common` | `no_std` lib, `user` feature | Apache-2.0 | `#[repr(C)]` types shared by kernel and userspace. `user` enables `aya::Pod` impls. |
-| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `pipeline.rs`, `store.rs`), handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`), and serves the control plane (`api.rs`, `versions.rs`, `audit.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
+| `nexwarden-agent` | bin `nexwardend` | Apache-2.0 | Daemon: loads and attaches programs (`kernel.rs`), runs the reader and the Enrich → Classify → Detect → Evaluate → Sink pipeline (`enrich/`, `identity.rs`, `detect.rs`, `pipeline.rs`, `store.rs`), exports events to SIEM sinks with per-sink queues and a disk spool (`export/`, docs/EXPORT.md) and serves Prometheus metrics (`prom.rs`), handles config, reload, watchdog and capabilities (`config.rs`, `ops.rs`), and serves the control plane (`api.rs`, `versions.rs`, `audit.rs`). `build.rs` compiles and embeds the eBPF object via `aya-build`. |
 | `nexwarden-api` | lib | Apache-2.0 | Control plane API: `proto/nexwarden/v1/agent.proto` (gRPC package `nexwarden.v1`, compiled by protox in `build.rs`, no `protoc`), generated tonic client/server, and the unix-socket client `connect`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI (docs/CLI.md): `status`, `mode`, `events`, `procs`, `flows`, `policy generate/validate/lint/diff/apply/rollback/list/schema`, `doctor`. Commands live in `src/cli.rs` (clap + std only: `build.rs` includes it to generate completions and man pages). Snapshot tests (insta) against a mock API server. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes, JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
@@ -58,7 +58,7 @@ cargo deny check
 AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is unavailable
 ```
 
-`vm-test` needs `qemu-system-x86`, `qemu-utils` and `genisoimage` (apt names), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI runs `vm-test` on every push and PR after the `check` job: the image is cached per month, and the console is uploaded as an artifact on failure.
+`vm-test` needs `qemu-system-x86`, `qemu-utils`, `genisoimage` and `musl-tools` (apt names; ring, the export sinks' TLS, compiles C for the static musl build), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI runs `vm-test` on every push and PR after the `check` job: the image is cached per month, and the console is uploaded as an artifact on failure.
 
 `nexwarden-ebpf` is not a default member; never build it for the host target directly.
 
@@ -81,9 +81,11 @@ AYA_BUILD_SKIP=1 cargo clippy ...        # skip eBPF compile when bpf-linker is 
 - Fail open: a zeroed `MODE` must mean learn / allow.
 - The ring buffer reader never blocks: hand off with `try_send`, and count drops.
 - Every in-memory cache is a `BoundedMap` (or otherwise hard-bounded). Anything stored gets a retention limit. `cargo xtask soak` must stay flat.
+- Exported event fields are documented in docs/EVENTS.md (a test checks every emitted field). Adding a field is a minor `schema::SCHEMA_VERSION` bump; renaming, removing or retyping one is a major bump with a CHANGELOG note. Keep the ECS/OCSF mappings in `export/schema.rs` and the Wazuh rules in deploy/wazuh/ in step.
+- Export never blocks the pipeline or enforcement: `Exporter::publish` only `try_send`s, and a sink that fails to start is logged and skipped. Sinks are tested against mock servers (`export/tests.rs`); new metrics the Grafana dashboard uses must exist (`prom::tests`).
 - Enrichment that touches the filesystem takes the host root as a parameter, so it can be tested against `enrich::testfs::FakeHost`.
 - Never write `IDENTITY` from data you can't tie to the current holder of the pid (check the `/proc` start time). Never overwrite a non-zero identity except right after an exec.
-- New config keys go into `config.rs` *and* the ```toml block in docs/CONFIG.md; a unit test compares the two. Mark settings that need a restart in `Config::restart_required`.
+- New config keys go into `config.rs` *and* the ```toml block in docs/CONFIG.md; a unit test compares the two. (Export sinks are `[[sink.<type>]]` lists, documented in docs/EXPORT.md instead.) Mark settings that need a restart in `Config::restart_required`.
 - Capability changes are reflected in `ops::required`, docs/PRIVILEGES.md and `packaging/nexwardend.service`.
 - API changes are backwards compatible within `nexwarden.v1` (new fields and calls only; never renumber or reuse a field). Every call authorises first: read-only calls `Access::Read`, anything that changes the agent `Access::Write` plus an audit record (also when denied or failing).
 - CLI output changes update the insta snapshots (`INSTA_UPDATE=always cargo test -p nexwarden-cli`, then review the diff). Exit codes are documented in docs/CLI.md; don't change their meaning.

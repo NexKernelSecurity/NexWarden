@@ -4,10 +4,17 @@
 //! `/etc/nexwarden/config.toml`: schema, defaults, validation and reload rules.
 //! The documented default (docs/CONFIG.md) is parsed by a unit test.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+pub use crate::export::{
+    EventFilter, redact::Field as RedactField, schema::Format as ExportFormat,
+};
 
 /// Default config file location.
 pub const DEFAULT_PATH: &str = "/etc/nexwarden/config.toml";
@@ -36,6 +43,10 @@ pub struct Config {
     pub api: Api,
     /// Learning window.
     pub learn: Learn,
+    /// Prometheus endpoint.
+    pub metrics: MetricsCfg,
+    /// Built-in detections.
+    pub alerts: Alerts,
 }
 
 /// Operating mode written to the kernel `MODE` map.
@@ -249,12 +260,505 @@ impl Default for Log {
     }
 }
 
-/// `[sink]`.
+/// `[sink]`: stdout, and the export sinks (docs/EXPORT.md), each a list.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sink {
     /// Write every enriched event as a JSON line on stdout.
     pub stdout_events: bool,
+    /// `[[sink.file]]`: JSON lines files with rotation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file: Vec<FileSink>,
+    /// `[[sink.syslog]]`: RFC 5424, CEF or JSON over UDP, TCP or TLS.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub syslog: Vec<SyslogSink>,
+    /// `[[sink.wazuh]]`: syslog in the format of `deploy/wazuh/` (JSON by default).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wazuh: Vec<SyslogSink>,
+    /// `[[sink.elasticsearch]]`: Elasticsearch/OpenSearch bulk API, ECS documents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elasticsearch: Vec<ElasticsearchSink>,
+    /// `[[sink.splunk]]`: Splunk HTTP Event Collector.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splunk: Vec<SplunkSink>,
+    /// `[[sink.otlp]]`: OpenTelemetry logs over OTLP/gRPC.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub otlp: Vec<OtlpSink>,
+    /// `[[sink.webhook]]`: HTTP POST of JSON batches, HMAC-SHA256 signed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub webhook: Vec<WebhookSink>,
+}
+
+/// Settings every export sink has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SinkCommon {
+    /// Name (spool directory, metrics label).
+    pub name: String,
+    /// Event types sent.
+    pub events: Vec<EventFilter>,
+    /// Fields redacted before queueing.
+    pub redact: Vec<RedactField>,
+    /// In-memory queue capacity (events).
+    pub queue: usize,
+    /// Events per send.
+    pub batch: usize,
+    /// Longest wait to fill a batch (ms).
+    pub flush_ms: u64,
+    /// Disk spool limit (0: no spool, drop while the destination is down).
+    pub spool_max_bytes: u64,
+}
+
+fn default_events() -> Vec<EventFilter> {
+    vec![EventFilter::Alert, EventFilter::Decision]
+}
+
+/// Declares a sink config struct: the common settings plus its own.
+macro_rules! sink_cfg {
+    ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty = $d:expr,)* }) => {
+        $(#[$m])*
+        #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            /// Unique name: spool directory and metrics label (`[a-z0-9_-]`;
+            /// defaults to the sink type).
+            pub name: String,
+            /// Event types sent: `exec`, `exit`, `connect`, `decision`, `alert`.
+            pub events: Vec<EventFilter>,
+            /// Fields redacted before queueing: `args`, `user`, `uid`, `host`.
+            pub redact: Vec<RedactField>,
+            /// In-memory queue (events); when full, new events are dropped and counted.
+            pub queue: usize,
+            /// Events per send.
+            pub batch: usize,
+            /// Longest wait to fill a batch (ms).
+            pub flush_ms: u64,
+            /// Disk spool for while the destination is down (bytes; 0 = drop instead).
+            pub spool_max_bytes: u64,
+            $($(#[$fm])* pub $f: $t,)*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    name: String::new(),
+                    events: default_events(),
+                    redact: Vec::new(),
+                    queue: 10_000,
+                    batch: 500,
+                    flush_ms: 500,
+                    spool_max_bytes: 256 * 1024 * 1024,
+                    $($f: $d,)*
+                }
+            }
+        }
+
+        impl $name {
+            /// The common settings; an empty name becomes `kind`.
+            pub fn common(&self, kind: &str) -> SinkCommon {
+                SinkCommon {
+                    name: if self.name.is_empty() { kind.to_owned() } else { self.name.clone() },
+                    events: self.events.clone(),
+                    redact: self.redact.clone(),
+                    queue: self.queue,
+                    batch: self.batch,
+                    flush_ms: self.flush_ms,
+                    spool_max_bytes: self.spool_max_bytes,
+                }
+            }
+        }
+    };
+}
+
+/// Syslog transport.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// UDP (RFC 5426), one datagram per event.
+    #[default]
+    Udp,
+    /// TCP (RFC 6587).
+    Tcp,
+    /// TLS (RFC 5425).
+    Tls,
+}
+
+/// Syslog message format.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogFormat {
+    /// RFC 5424 header, the native event as JSON in MSG.
+    Rfc5424,
+    /// BSD (RFC 3164) header, CEF message.
+    Cef,
+    /// BSD (RFC 3164) header, `nexwarden: ` and the native event as JSON (Wazuh).
+    Json,
+}
+
+sink_cfg! {
+    /// `[[sink.file]]`.
+    FileSink {
+        /// File written (absolute).
+        path: PathBuf = "/var/log/nexwarden/events.jsonl".into(),
+        /// `native`, `ecs` or `ocsf`.
+        format: ExportFormat = ExportFormat::Native,
+        /// Rotate when the file would grow past this.
+        max_bytes: u64 = 100 * 1024 * 1024,
+        /// Rotated files kept (`path.1` is the newest).
+        max_files: u32 = 5,
+    }
+}
+
+sink_cfg! {
+    /// `[[sink.syslog]]` and `[[sink.wazuh]]`.
+    SyslogSink {
+        /// `host:port` of the collector.
+        address: String = "127.0.0.1:514".into(),
+        /// `udp`, `tcp` or `tls`.
+        protocol: Transport = Transport::Udp,
+        /// `rfc5424`, `cef` or `json` (default: `rfc5424`; `json` for wazuh).
+        format: Option<SyslogFormat> = None,
+        /// Facility name (`local0`..`local7`, `auth`, `authpriv`, `daemon`, `user`, ...).
+        facility: String = "local4".into(),
+        /// APP-NAME / tag.
+        app_name: String = "nexwarden".into(),
+        /// Extra CA certificates (PEM) for `tls`, on top of the system store.
+        ca_file: Option<PathBuf> = None,
+        /// TLS server name, if it differs from the host in `address`.
+        server_name: Option<String> = None,
+    }
+}
+
+sink_cfg! {
+    /// `[[sink.elasticsearch]]` (also OpenSearch).
+    ElasticsearchSink {
+        /// Base URL, e.g. `https://es.plant.local:9200`.
+        url: String = "http://127.0.0.1:9200".into(),
+        /// Index or data stream (`create` operations, ECS documents).
+        index: String = "logs-nexwarden-default".into(),
+        /// Basic auth user (with `password_file`).
+        username: Option<String> = None,
+        /// File holding the basic auth password.
+        password_file: Option<PathBuf> = None,
+        /// File holding an API key (`Authorization: ApiKey ...`), instead of basic auth.
+        api_key_file: Option<PathBuf> = None,
+        /// Ingest pipeline.
+        pipeline: Option<String> = None,
+        /// Extra CA certificates (PEM), on top of the system store.
+        ca_file: Option<PathBuf> = None,
+        /// Request timeout.
+        timeout_secs: u64 = 10,
+    }
+}
+
+sink_cfg! {
+    /// `[[sink.splunk]]`.
+    SplunkSink {
+        /// HEC base URL, e.g. `https://splunk.plant.local:8088`.
+        url: String = "https://127.0.0.1:8088".into(),
+        /// File holding the HEC token.
+        token_file: PathBuf = PathBuf::new(),
+        /// Index (default: the token's).
+        index: Option<String> = None,
+        /// Sourcetype.
+        sourcetype: String = "nexwarden:event".into(),
+        /// Source.
+        source: String = "nexwarden".into(),
+        /// `native`, `ecs` or `ocsf`.
+        format: ExportFormat = ExportFormat::Native,
+        /// Extra CA certificates (PEM), on top of the system store.
+        ca_file: Option<PathBuf> = None,
+        /// Request timeout.
+        timeout_secs: u64 = 10,
+    }
+}
+
+sink_cfg! {
+    /// `[[sink.otlp]]`.
+    OtlpSink {
+        /// Collector endpoint: `http://host:4317`, or `https://` for TLS.
+        endpoint: String = "http://127.0.0.1:4317".into(),
+        /// Extra gRPC metadata, e.g. `{ authorization = "Bearer ..." }`.
+        headers: BTreeMap<String, String> = BTreeMap::new(),
+        /// Extra CA certificate (PEM) for `https://`, on top of the system store.
+        ca_file: Option<PathBuf> = None,
+        /// Request timeout.
+        timeout_secs: u64 = 10,
+    }
+}
+
+sink_cfg! {
+    /// `[[sink.webhook]]`.
+    WebhookSink {
+        /// URL the batches are POSTed to.
+        url: String = String::new(),
+        /// File holding the HMAC-SHA256 key (required).
+        secret_file: PathBuf = PathBuf::new(),
+        /// `native`, `ecs` or `ocsf`.
+        format: ExportFormat = ExportFormat::Native,
+        /// Extra request headers.
+        headers: BTreeMap<String, String> = BTreeMap::new(),
+        /// Extra CA certificates (PEM), on top of the system store.
+        ca_file: Option<PathBuf> = None,
+        /// Request timeout.
+        timeout_secs: u64 = 10,
+    }
+}
+
+/// One configured sink.
+#[derive(Debug, PartialEq)]
+pub enum Output<'a> {
+    /// `[[sink.file]]`.
+    File(&'a FileSink),
+    /// `[[sink.syslog]]`.
+    Syslog(&'a SyslogSink),
+    /// `[[sink.wazuh]]`.
+    Wazuh(&'a SyslogSink),
+    /// `[[sink.elasticsearch]]`.
+    Elasticsearch(&'a ElasticsearchSink),
+    /// `[[sink.splunk]]`.
+    Splunk(&'a SplunkSink),
+    /// `[[sink.otlp]]`.
+    Otlp(&'a OtlpSink),
+    /// `[[sink.webhook]]`.
+    Webhook(&'a WebhookSink),
+}
+
+impl Output<'_> {
+    /// The sink type, as in the config section name.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::File(_) => "file",
+            Self::Syslog(_) => "syslog",
+            Self::Wazuh(_) => "wazuh",
+            Self::Elasticsearch(_) => "elasticsearch",
+            Self::Splunk(_) => "splunk",
+            Self::Otlp(_) => "otlp",
+            Self::Webhook(_) => "webhook",
+        }
+    }
+
+    /// The common settings.
+    pub fn common(&self) -> SinkCommon {
+        let k = self.kind();
+        match self {
+            Self::File(c) => c.common(k),
+            Self::Syslog(c) | Self::Wazuh(c) => c.common(k),
+            Self::Elasticsearch(c) => c.common(k),
+            Self::Splunk(c) => c.common(k),
+            Self::Otlp(c) => c.common(k),
+            Self::Webhook(c) => c.common(k),
+        }
+    }
+}
+
+impl Sink {
+    /// Every configured export sink.
+    pub fn outputs(&self) -> Vec<Output<'_>> {
+        let mut v = Vec::new();
+        v.extend(self.file.iter().map(Output::File));
+        v.extend(self.syslog.iter().map(Output::Syslog));
+        v.extend(self.wazuh.iter().map(Output::Wazuh));
+        v.extend(self.elasticsearch.iter().map(Output::Elasticsearch));
+        v.extend(self.splunk.iter().map(Output::Splunk));
+        v.extend(self.otlp.iter().map(Output::Otlp));
+        v.extend(self.webhook.iter().map(Output::Webhook));
+        v
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let mut names = std::collections::BTreeSet::new();
+        for o in self.outputs() {
+            let c = o.common();
+            crate::export::validate_common(o.kind(), &c)?;
+            ensure!(
+                names.insert(c.name.clone()),
+                "two sinks are named {:?}: give each [[sink.{}]] a distinct name",
+                c.name,
+                o.kind()
+            );
+            let n = &c.name;
+            let url = |u: &str| {
+                ensure!(
+                    u.starts_with("http://") || u.starts_with("https://"),
+                    "sink {n}: {u:?} must start with http:// or https://"
+                );
+                Ok(())
+            };
+            let abs = |what: &str, p: &Path| {
+                ensure!(p.is_absolute(), "sink {n}: {what} must be an absolute path");
+                Ok(())
+            };
+            match o {
+                Output::File(f) => {
+                    abs("path", &f.path)?;
+                    ensure!(f.max_bytes >= 4096, "sink {n}: max_bytes must be >= 4096");
+                    ensure!(f.max_files <= 1000, "sink {n}: max_files must be <= 1000");
+                }
+                Output::Syslog(s) | Output::Wazuh(s) => {
+                    ensure!(
+                        s.address
+                            .rsplit_once(':')
+                            .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()),
+                        "sink {n}: address {:?} must be host:port",
+                        s.address
+                    );
+                    ensure!(
+                        crate::export::syslog::facility(&s.facility).is_some(),
+                        "sink {n}: unknown facility {:?}",
+                        s.facility
+                    );
+                    ensure!(
+                        !s.app_name.is_empty()
+                            && s.app_name.len() <= 48
+                            && s.app_name.bytes().all(|b| b.is_ascii_graphic()),
+                        "sink {n}: app_name must be 1-48 printable ASCII characters"
+                    );
+                    if let Some(p) = &s.ca_file {
+                        abs("ca_file", p)?;
+                    }
+                }
+                Output::Elasticsearch(e) => {
+                    url(&e.url)?;
+                    ensure!(!e.index.is_empty(), "sink {n}: index must not be empty");
+                    ensure!(
+                        !(e.password_file.is_some() && e.api_key_file.is_some()),
+                        "sink {n}: use password_file or api_key_file, not both"
+                    );
+                    ensure!(
+                        e.password_file.is_none() || e.username.is_some(),
+                        "sink {n}: password_file needs username"
+                    );
+                    for p in [&e.password_file, &e.api_key_file, &e.ca_file]
+                        .into_iter()
+                        .flatten()
+                    {
+                        abs("file", p)?;
+                    }
+                }
+                Output::Splunk(s) => {
+                    url(&s.url)?;
+                    abs("token_file", &s.token_file)?;
+                    if let Some(p) = &s.ca_file {
+                        abs("ca_file", p)?;
+                    }
+                }
+                Output::Otlp(o) => {
+                    url(&o.endpoint)?;
+                    if let Some(p) = &o.ca_file {
+                        abs("ca_file", p)?;
+                    }
+                }
+                Output::Webhook(w) => {
+                    url(&w.url)?;
+                    abs("secret_file", &w.secret_file)?;
+                    if let Some(p) = &w.ca_file {
+                        abs("ca_file", p)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[metrics]`: the Prometheus endpoint.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsCfg {
+    /// Serve `GET /metrics`.
+    pub enabled: bool,
+    /// Address served. Loopback by default; anything else is exposed to the network
+    /// without authentication (put a TLS proxy in front).
+    pub listen: std::net::SocketAddr,
+    /// Distinct identities labelled in `nexwarden_denies_total`; the rest count
+    /// under `identity="other"`.
+    pub max_identity_labels: usize,
+    /// How often kernel map usage is counted (seconds).
+    pub map_usage_interval_secs: u64,
+}
+
+impl Default for MetricsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 9475)),
+            max_identity_labels: 256,
+            map_usage_interval_secs: 30,
+        }
+    }
+}
+
+/// `[alerts]`: the built-in detections (docs/EVENTS.md#alerts).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Alerts {
+    /// Run the detections (in every mode).
+    pub enabled: bool,
+    /// Rules turned off, by id.
+    pub disabled_rules: Vec<String>,
+    /// Executable names (or full paths) that are servers: their first outbound
+    /// connection to a destination raises `server_first_outbound`.
+    pub server_binaries: Vec<String>,
+    /// Path prefixes binaries should not run network code from (`temp_exe_network`;
+    /// memfd binaries always count).
+    pub temp_paths: Vec<String>,
+    /// Executable names (or full paths) allowed raw and packet sockets.
+    pub raw_socket_allow: Vec<String>,
+    /// Threat-intel feed: one IP address or CIDR per line, `#` comments. Re-read when
+    /// it changes. Unset: rule off.
+    pub threat_intel_file: Option<PathBuf>,
+    /// The same alert (rule, identity, detail) is raised at most once per this.
+    pub suppress_secs: u64,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect();
+        Self {
+            enabled: true,
+            disabled_rules: Vec::new(),
+            server_binaries: v(&[
+                "nginx",
+                "apache2",
+                "httpd",
+                "lighttpd",
+                "caddy",
+                "haproxy",
+                "sshd",
+                "postgres",
+                "mysqld",
+                "mariadbd",
+                "redis-server",
+                "mongod",
+                "memcached",
+                "named",
+                "dovecot",
+                "vsftpd",
+                "proftpd",
+                "smbd",
+                "slapd",
+                "php-fpm",
+                "mosquitto",
+                "influxd",
+            ]),
+            temp_paths: v(&["/tmp/", "/var/tmp/", "/dev/shm/"]),
+            raw_socket_allow: v(&[
+                "ping",
+                "ping6",
+                "arping",
+                "traceroute",
+                "dhclient",
+                "dhcpcd",
+                "systemd-networkd",
+                "NetworkManager",
+                "lldpd",
+                "tcpdump",
+                "nexwardend",
+            ]),
+            threat_intel_file: None,
+            suppress_secs: 3600,
+        }
+    }
 }
 
 /// `[policy]`.
@@ -446,6 +950,28 @@ impl Config {
         if let Err(e) = tracing_subscriber::EnvFilter::try_new(&self.log.level) {
             bail!("log.level {:?} is not a valid filter: {e}", self.log.level);
         }
+        self.sink.validate()?;
+        ensure!(
+            self.metrics.max_identity_labels <= 100_000,
+            "metrics.max_identity_labels must be <= 100000"
+        );
+        ensure!(
+            self.metrics.map_usage_interval_secs >= 1,
+            "metrics.map_usage_interval_secs must be >= 1"
+        );
+        for r in &self.alerts.disabled_rules {
+            ensure!(
+                crate::detect::RULES.contains(&r.as_str()),
+                "alerts.disabled_rules: unknown rule {r:?} (known: {})",
+                crate::detect::RULES.join(", ")
+            );
+        }
+        if let Some(p) = &self.alerts.threat_intel_file {
+            ensure!(
+                p.is_absolute(),
+                "alerts.threat_intel_file must be an absolute path"
+            );
+        }
         Ok(())
     }
 
@@ -481,6 +1007,11 @@ impl Config {
                 self.dns.resolv_conf != new.dns.resolv_conf,
             ),
             ("api.socket", self.api.socket != new.api.socket),
+            (
+                "sink (export sinks; stdout_events reloads)",
+                self.sink.outputs() != new.sink.outputs(),
+            ),
+            ("metrics", self.metrics != new.metrics),
         ];
         checks
             .into_iter()
@@ -504,6 +1035,23 @@ mod tests {
             .and_then(|s| s.split("\n```").next())
             .unwrap();
         assert_eq!(Config::parse(block).unwrap(), Config::default());
+        // Equality alone passes when a key is missing (it defaults): every key must be written.
+        let toml::Value::Table(all) = toml::Value::try_from(Config::default()).unwrap() else {
+            panic!("config is not a table")
+        };
+        for (section, keys) in all {
+            let body = block
+                .split(&format!("[{section}]\n"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("[{section}] missing"));
+            let body = body.split("\n[").next().unwrap();
+            for key in keys.as_table().unwrap().keys() {
+                assert!(
+                    body.lines().any(|l| l.starts_with(&format!("{key} ="))),
+                    "{section}.{key} is not in the documented default"
+                );
+            }
+        }
     }
 
     #[test]

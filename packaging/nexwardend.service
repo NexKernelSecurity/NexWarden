@@ -29,6 +29,9 @@ RuntimeDirectory=nexwarden
 # 0755 so members of the nexwarden group reach api.sock (itself 0660 root:nexwarden).
 RuntimeDirectoryMode=0755
 StateDirectoryMode=0700
+# Default path of [[sink.file]] (writable despite ProtectSystem=strict); spools live in the state dir.
+LogsDirectory=nexwarden
+LogsDirectoryMode=0750
 ConfigurationDirectory=nexwarden
 UMask=0077
 

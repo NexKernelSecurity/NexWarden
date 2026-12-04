@@ -6,6 +6,15 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- Security-stack integration (docs/EXPORT.md, docs/EVENTS.md):
+  - **Event export:** `[[sink.<type>]]` sinks for JSON lines files (rotation), syslog (RFC 5424 or CEF over UDP/TCP/TLS), Wazuh (decoder and rules in `deploy/wazuh/`), Elasticsearch/OpenSearch (`_bulk`, ECS documents, idempotent by event id), Splunk HEC, OpenTelemetry logs (OTLP/gRPC) and HMAC-SHA256-signed webhooks. Each sink has its own bounded queue, batching, retry with exponential backoff and a bounded disk spool that keeps order and survives restarts; delivery is at least once. A sink that cannot start is skipped, never stopping the agent.
+  - **Event schema 1.0:** every exported event carries `schema_version`, a unique `id` and `host`; all fields are documented, with ECS 8.17 and OCSF 1.4 (Network Activity, Process Activity, Detection Finding) renderings and CEF.
+  - **Alerts:** built-in detections in every mode: first outbound destination of a server binary, network use from `/tmp`, `/dev/shm` or a memfd, new listening ports, raw sockets, and an optional threat-intel IP/CIDR file (`[alerts]`). Alerts are events (`event = "alert"`) with suppression of repeats.
+  - **Redaction:** per-sink `redact` of command-line args, user and group names, uid/gid and host.
+  - **Metrics:** Prometheus endpoint (`[metrics]`, off by default, `127.0.0.1:9475`): events by type, denies by identity, alerts by rule, ring buffer and pipeline drops, queue depth, enrichment cache hits, policy generation, kernel map usage and per-sink delivery. Grafana dashboard in `deploy/grafana/nexwarden.json`.
+  - Kernel: a `listen` event (hook 10) on the TCP CLOSE → LISTEN transition, with the listening address. The store remembers listening ports per identity.
+  - Packaging: `LogsDirectory=nexwarden` (0750) so the default file sink path is writable under `ProtectSystem=strict`.
+  - **Tests:** every sink against a mock server (HTTP for Elasticsearch, Splunk and webhooks, a tonic OTLP collector, TCP/UDP syslog listeners); the spool by killing the destination mid-stream and by restarting the agent; docs coverage of every emitted field and config key.
 - Control plane (docs/CLI.md):
   - **API:** gRPC `nexwarden.v1` (new crate `nexwarden-api`, tonic, `.proto` compiled by protox) on `api.socket`, `0660 root:nexwarden`. Calls are authorised by peer credentials: read-only for root and the `nexwarden` group, mutating for root only. Every mutating call is appended to `<state_dir>/audit.log`, including denied and failed ones.
   - **Policy versions:** `policy apply` stores self-contained versions in `<state_dir>/policies` and keeps the last 10; `policy rollback` returns to the previous one (or `--to V`); a failed install switches back. `policy list` shows them.

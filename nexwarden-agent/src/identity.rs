@@ -42,6 +42,10 @@ pub trait KernelMaps {
     fn clear_policy_bank(&mut self, generation: u32) -> anyhow::Result<usize>;
     /// Adds one entry to the policy bank of `generation`.
     fn insert_policy(&mut self, generation: u32, e: &Entry) -> anyhow::Result<()>;
+    /// Entries in use and capacity of the maps the agent writes (Prometheus).
+    fn usage(&self) -> Vec<crate::metrics::MapUsage> {
+        Vec::new()
+    }
 }
 
 /// Result of classifying one process.

@@ -1,0 +1,78 @@
+<!--
+  NexWarden rules for Wazuh (deploy/wazuh/README.md). IDs 100700-100799.
+  SPDX-License-Identifier: Apache-2.0
+  Copyright 2026 NEXKERNEL
+-->
+<group name="nexwarden,">
+
+  <rule id="100700" level="0">
+    <decoded_as>nexwarden</decoded_as>
+    <description>NexWarden events.</description>
+  </rule>
+
+  <!-- Network decisions -->
+  <rule id="100701" level="3">
+    <if_sid>100700</if_sid>
+    <field name="event">^connect$</field>
+    <description>NexWarden: $(hook) by $(exe) ($(verdict)).</description>
+    <group>nexwarden_network,</group>
+  </rule>
+
+  <rule id="100702" level="10">
+    <if_sid>100701</if_sid>
+    <field name="verdict">^deny$</field>
+    <description>NexWarden: $(exe) denied: $(local) -> $(remote).</description>
+    <group>nexwarden_deny,</group>
+  </rule>
+
+  <rule id="100703" level="6">
+    <if_sid>100701</if_sid>
+    <field name="flags">would_deny</field>
+    <description>NexWarden: enforce mode would deny $(exe): $(local) -> $(remote).</description>
+    <group>nexwarden_would_deny,</group>
+  </rule>
+
+  <!-- Built-in detections (docs/EVENTS.md, "Alerts") -->
+  <rule id="100710" level="8">
+    <if_sid>100700</if_sid>
+    <field name="event">^alert$</field>
+    <description>NexWarden alert $(rule): $(summary)</description>
+    <group>nexwarden_alert,</group>
+  </rule>
+
+  <rule id="100711" level="12">
+    <if_sid>100710</if_sid>
+    <field name="rule">^server_first_outbound$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1071</id></mitre>
+  </rule>
+
+  <rule id="100712" level="12">
+    <if_sid>100710</if_sid>
+    <field name="rule">^temp_exe_network$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1620</id></mitre>
+  </rule>
+
+  <rule id="100713" level="8">
+    <if_sid>100710</if_sid>
+    <field name="rule">^new_listener$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1571</id></mitre>
+  </rule>
+
+  <rule id="100714" level="8">
+    <if_sid>100710</if_sid>
+    <field name="rule">^raw_socket$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1040</id></mitre>
+  </rule>
+
+  <rule id="100715" level="14">
+    <if_sid>100710</if_sid>
+    <field name="rule">^threat_intel$</field>
+    <description>NexWarden: $(summary)</description>
+    <mitre><id>T1071</id></mitre>
+  </rule>
+
+</group>

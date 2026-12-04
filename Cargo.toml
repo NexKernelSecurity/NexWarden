@@ -69,6 +69,15 @@ clap_complete = { version = "4.6.12", default-features = false }
 clap_mangen = { version = "0.3.4", default-features = false }
 insta = { version = "1.49.0", default-features = false, features = ["colors"] }
 
+# Event export (docs/EXPORT.md). TLS everywhere is rustls with the ring provider and
+# the system CA store (no C TLS library, no aws-lc build).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-native-certs = { version = "0.8" }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs"] }
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"

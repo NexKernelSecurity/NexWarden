@@ -128,6 +128,7 @@ pub fn hook_name(h: u8) -> &'static str {
         hook::PACKET_SOCKET => "packet_socket",
         hook::RECVMSG4 => "recvmsg4",
         hook::RECVMSG6 => "recvmsg6",
+        hook::LISTEN => "listen",
         _ => "unknown",
     }
 }
