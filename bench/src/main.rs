@@ -655,7 +655,9 @@ fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
                 format!("{mode} connect() {f} overhead µs"),
                 over(&format!("head/{mode}"), f),
                 over(&format!("base/{mode}"), f),
-                2.0,
+                // The tail jitters more: in one CI run the unchanged base agent's
+                // p99 overhead differed by 2.4 µs between its audit and enforce runs.
+                if f == "p99" { 5.0 } else { 2.0 },
             ));
         }
     }
