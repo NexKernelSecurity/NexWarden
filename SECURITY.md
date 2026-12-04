@@ -26,8 +26,7 @@ Report it privately, by either:
 1. **GitHub private vulnerability reporting** (preferred):
    [Report a vulnerability](https://github.com/NexKernelSecurity/NexWarden/security/advisories/new)
    on the repository's Security tab.
-2. **Email**: security@nexkernel.example (placeholder: replace with NEXKERNEL's
-   security contact before publishing this file). Encrypt sensitive details if
+2. **Email**: security@nexkernel.com. Encrypt sensitive details if
    you can; ask for our key in a first message without them.
 
 Please include:
