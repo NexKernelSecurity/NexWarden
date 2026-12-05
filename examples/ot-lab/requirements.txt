@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pinned by hash (pip --require-hashes); Dependabot updates it.
+pymodbus==3.6.9 \
+    --hash=sha256:91dea79f157ca2d26c137190de76dce5a6c99c0ea514d2d1bf3980acbbdaf29c \
+    --hash=sha256:f4223b72c20cd00a2cf25f6ddb31ecb2c0587309111a55283b2f4a1ac115e4cc

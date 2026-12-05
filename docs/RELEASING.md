@@ -81,7 +81,7 @@ Scorecard, and code scanning is off.
 - Every action is pinned by commit SHA with its version in a comment. Dependabot
   (`.github/dependabot.yml`) updates the SHA and the comment together, weekly,
   for cargo (workspace and `fuzz/`), GitHub Actions (workflows and the composite
-  setup action) and the container base image.
+  setup action), the container base images and the OT lab's pip packages.
 - One exception: the SLSA generator's reusable workflows are referenced by tag
   (`@v2.1.0`), because slsa-verifier identifies the builder by that tag.
   Scorecard reports it; that is expected.
@@ -91,4 +91,7 @@ Scorecard, and code scanning is off.
 - Downloaded tools are checked against a pinned SHA-256 (bpf-linker in the setup
   action, cosign in `install.sh`) or installed from crates.io with `--locked` at
   a fixed version.
-- The container base image is pinned by digest.
+- Container base images (`packaging/container`, `examples/ot-lab`) are pinned
+  by digest, and the OT lab's pip packages by hash (`--require-hashes`).
+- CodeQL (`codeql.yml`) analyses the Rust workspace, the workflows and the OT
+  lab's Python on every PR and push to `main`.

@@ -3,9 +3,10 @@
 #
 # One image for the three lab containers: the PLC (pymodbus server), the HMI and
 # the attacker (stdlib Modbus clients).
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
-RUN pip install --no-cache-dir pymodbus==3.6.9
+COPY requirements.txt /lab/
+RUN pip install --no-cache-dir --require-hashes -r /lab/requirements.txt
 
 COPY plc.py client.py /lab/
 
