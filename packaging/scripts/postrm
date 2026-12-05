@@ -1,0 +1,17 @@
+#!/bin/sh
+# NexWarden post-removal, shared by the .deb (postrm remove|purge|...) and the
+# .rpm (%postun 0 = erase, 1 = upgrade). Only `apt purge` deletes the agent's
+# state (learned identities and flows, policy versions) and logs.
+set -e
+
+case "$1" in
+    remove | purge | 0)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/nexwarden /var/log/nexwarden
+fi
+exit 0

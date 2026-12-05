@@ -1,0 +1,10 @@
+NexWarden is starting on every node in {{ .Values.config.agent.mode }} mode{{ if ne .Values.config.agent.mode "enforce" }} (nothing is blocked){{ end }}.
+
+Status of one node's agent:
+  kubectl -n {{ .Release.Namespace }} exec ds/{{ include "nexwarden.fullname" . }} -- nexwarden status
+
+The namespace must allow privileged pods (Pod Security Admission):
+  kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
+
+Learn, then generate and review a policy (docs/POLICY.md):
+  kubectl -n {{ .Release.Namespace }} exec ds/{{ include "nexwarden.fullname" . }} -- nexwarden policy generate

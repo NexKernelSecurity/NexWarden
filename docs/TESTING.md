@@ -22,6 +22,14 @@ any step failed. A missing tool fails its step with the command that installs it
 | `e2e` | `cargo xtask ot-lab-test` | `e2e.yml` (also learn -> generate -> enforce on the runner's kernel) |
 | `bench` | `cargo xtask bench --base origin/main` (fails on a regression over 10%) | `ci.yml` |
 
+Packaging is checked outside `test --all`, because it needs Docker and the release
+tools (docs/RELEASING.md):
+
+| CI job | Commands | Workflow |
+|---|---|---|
+| `packages` | `cargo xtask dist x86_64-unknown-linux-musl`, `packaging/test-packages.sh`, then the container image starts and attaches | `ci.yml`; `release.yml` for both architectures |
+| `helm` | `helm lint --strict`, `deploy/kubernetes/render.sh` (the committed manifest must match) | `ci.yml` |
+
 ## What each part needs
 
 - **static, unit:**

@@ -1,0 +1,15 @@
+# NexWarden agent configuration (nexwardend). Every key and its default is
+# documented in docs/CONFIG.md (/usr/share/doc/nexwarden/CONFIG.md); keys left
+# out keep their defaults. Apply changes with `systemctl reload nexwardend`
+# (keys marked "restart" there need `systemctl restart nexwardend`).
+
+[agent]
+# learn | audit | enforce. The package always starts in learn mode: the agent
+# records which processes talk to what and never blocks anything. Move to audit,
+# then enforce, only after reviewing a generated policy (docs/POLICY.md):
+#   nexwarden policy generate > policy.yaml && nexwarden policy diff policy.yaml
+#   nexwarden policy apply policy.yaml && nexwarden mode audit
+mode = "learn"
+# What happens to the kernel programs when the agent stops: "detach" (nothing is
+# enforced while the agent is down) or "keep" (stay attached in their last mode).
+on_exit = "detach"

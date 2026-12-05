@@ -6,6 +6,8 @@
 mod changelog;
 mod compat;
 #[cfg(target_os = "linux")]
+mod dist;
+#[cfg(target_os = "linux")]
 mod integration;
 #[cfg(target_os = "linux")]
 mod lvh;
@@ -143,6 +145,12 @@ enum Task {
         #[arg(long, default_value_t = 60)]
         secs: u64,
         /// Targets (default: all).
+        targets: Vec<String>,
+    },
+    /// Release artifacts (static binaries, tarball, .deb, .rpm) in <target>/dist/;
+    /// needs cargo-zigbuild, zig, cargo-deb and cargo-generate-rpm (docs/RELEASING.md).
+    Dist {
+        /// Rust targets (default: x86_64 and aarch64 musl).
         targets: Vec<String>,
     },
     /// Fail if user-visible code changed since --base without a CHANGELOG.md entry.
@@ -364,6 +372,21 @@ fn main() -> anyhow::Result<()> {
         Task::Coverage { min_policy } => suite::coverage(min_policy),
         Task::Fuzz { secs, targets } => suite::fuzz(secs, &targets),
         Task::ChangelogCheck { base } => changelog::check(&base),
+        #[cfg(target_os = "linux")]
+        Task::Dist { targets } => {
+            let root = workspace().canonicalize()?;
+            let targets = if targets.is_empty() {
+                dist::TARGETS.map(str::to_owned).to_vec()
+            } else {
+                targets
+            };
+            for t in &targets {
+                dist::dist(&root, t)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Task::Dist { .. } => bail!("dist builds on Linux only"),
         Task::Soak => cargo(&[
             "test",
             "--release",

@@ -47,6 +47,8 @@ The agent opens no network listener except the optional Prometheus endpoint
 | Raw sockets (`SOCK_RAW`, `AF_PACKET`) | Detected (`raw_socket` flag and alert), not prevented. Needs `CAP_NET_RAW`. |
 | io_uring network operations | Prevented as any other connection (same cgroup hooks); also reported (`io_uring_network`). |
 | Connections from kernel threads | Out of scope (no process to attribute). |
+| Tampered release download or mirror | Prevented: `install.sh` refuses unless the checksums are signed by the release workflow and match (below). |
+| Compromised build dependency or CI action | Reduced: pinned by hash, reviewed through Dependabot PRs, release built twice and compared; not prevented (below). |
 
 ## Local attacker with root
 
@@ -180,6 +182,50 @@ raw tracepoints, which needs no `perf_event_open`, would remove it. The remainin
 process), `CAP_NET_ADMIN` (cgroup attach), `AF_PACKET` (DNS sniffing, optional),
 the host network and the full process tree. `cargo xtask vm-test` prints the
 score from the guest's systemd.
+
+## Supply chain and installation
+
+What a user installs is the output of `release.yml` ([RELEASING.md](RELEASING.md)),
+and [VERIFY.md](VERIFY.md) is how they check it.
+
+- **Tampered downloads.** Every release file and the image are signed with cosign
+  keyless. The signer identity is the release workflow at the release tag, so a
+  signature from any other workflow, branch, fork or person fails verification.
+  `install.sh` verifies the signed `SHA256SUMS` and the package checksum before
+  installing, and installs nothing if either fails. The cosign binary it may
+  download is checked against a SHA-256 in the script. The script itself is
+  fetched over HTTPS from the repository; read it before running it, since it
+  cannot verify itself.
+- **Compromised build inputs.** Actions are pinned by commit SHA and the base
+  image by digest; crates are locked by `Cargo.lock` and checked by `cargo deny`
+  and `cargo audit`; downloaded tools are hash-checked. This narrows, but does
+  not remove, the risk of a malicious upstream release that a maintainer then
+  merges. The SBOMs record exactly which crate versions went in.
+- **Compromised CI run.** The release job does not use the build cache. Two
+  independent runners must produce bit-identical artifacts before anything is
+  published. Provenance comes from the isolated SLSA generator, so a build step
+  cannot forge it. Workflows have read-only tokens by default; only the jobs that
+  sign or publish get `id-token`, `packages` or `contents: write`.
+- **Moved tags or unprotected `main`.** These are repository settings
+  (RELEASING.md, "Repository settings"), reported by OpenSSF Scorecard
+  (`scorecard.yml`) but not enforced by files in the repository.
+
+### The privileged container
+
+On Kubernetes the agent runs as a privileged DaemonSet with the host PID and
+network namespaces, and the node's root filesystem mounted read-only
+([INSTALL.md](INSTALL.md)). That is equivalent to root on the node, like the
+systemd service, but the capability bounding set and the systemd sandbox
+(`ProtectSystem`, `SystemCallFilter`, ...) do not apply. The remaining
+protections are:
+- the agent's own drop to its runtime capability set after attaching;
+- a read-only root filesystem;
+- no Kubernetes API token mounted;
+- a distroless image (no shell or package manager for an attacker to use).
+
+Whoever can create pods in the agent's namespace, or `exec` into them, has root
+on every node. Restrict that namespace accordingly; the Pod Security Admission
+label `privileged` is needed there and nowhere else.
 
 ## What NexWarden does not protect against
 

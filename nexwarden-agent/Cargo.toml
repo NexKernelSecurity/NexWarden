@@ -1,6 +1,6 @@
 [package]
 name = "nexwarden-agent"
-description = "NexWarden daemon (nexwardend)"
+description = "NexWarden process-aware network defense agent: nexwardend and the nexwarden CLI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -46,6 +46,61 @@ aya-build = { workspace = true }
 [[bin]]
 name = "nexwardend"
 path = "src/main.rs"
+
+# Packages (docs/INSTALL.md), built by `cargo xtask dist` with --no-build from the
+# static binaries it has just built: the agent, with the eBPF object embedded, and
+# the CLI. Both formats share the maintainer scripts in packaging/scripts/: a fresh
+# install starts the agent in learn mode, never enforce.
+[package.metadata.deb]
+name = "nexwarden"
+maintainer = "NEXKERNEL <security@nexkernel.com>"
+copyright = "2026 NEXKERNEL"
+license-file = ["../LICENSE-APACHE", "0"]
+extended-description = """Process-aware network defense agent for Linux. eBPF programs attribute every connection to the process that made it (executable, SHA-256, parent, user, cgroup, systemd unit); nexwardend learns normal behaviour, generates allow-policies and enforces them in the kernel. The package starts it in learn mode: it observes and never blocks until an operator selects enforce mode."""
+section = "net"
+priority = "optional"
+depends = ""
+maintainer-scripts = "../packaging/scripts/"
+conf-files = ["/etc/nexwarden/config.toml"]
+assets = [
+    ["target/release/nexwardend", "usr/sbin/", "755"],
+    ["target/release/nexwarden", "usr/bin/", "755"],
+    ["../packaging/nexwardend.service", "usr/lib/systemd/system/", "644"],
+    ["../packaging/nexwarden.sysusers.conf", "usr/lib/sysusers.d/nexwarden.conf", "644"],
+    ["../packaging/config.toml", "etc/nexwarden/config.toml", "640"],
+    ["target/release/man/*.1", "usr/share/man/man1/", "644"],
+    ["target/release/completions/nexwarden.bash", "usr/share/bash-completion/completions/nexwarden", "644"],
+    ["target/release/completions/_nexwarden", "usr/share/zsh/vendor-completions/", "644"],
+    ["target/release/completions/nexwarden.fish", "usr/share/fish/vendor_completions.d/", "644"],
+    ["../docs/*.md", "usr/share/doc/nexwarden/", "644"],
+    ["../LICENSE-APACHE", "usr/share/doc/nexwarden/", "644"],
+    ["../LICENSE-GPL2", "usr/share/doc/nexwarden/", "644"],
+    ["../LICENSE-MIT", "usr/share/doc/nexwarden/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "nexwarden"
+summary = "Process-aware network defense agent for Linux"
+license = "Apache-2.0 AND (GPL-2.0-only OR MIT)"
+url = "https://github.com/NexKernelSecurity/NexWarden"
+post_install_script = "../packaging/scripts/postinst"
+pre_uninstall_script = "../packaging/scripts/prerm"
+post_uninstall_script = "../packaging/scripts/postrm"
+assets = [
+    { source = "target/release/nexwardend", dest = "/usr/sbin/nexwardend", mode = "755" },
+    { source = "target/release/nexwarden", dest = "/usr/bin/nexwarden", mode = "755" },
+    { source = "../packaging/nexwardend.service", dest = "/usr/lib/systemd/system/nexwardend.service", mode = "644" },
+    { source = "../packaging/nexwarden.sysusers.conf", dest = "/usr/lib/sysusers.d/nexwarden.conf", mode = "644" },
+    { source = "../packaging/config.toml", dest = "/etc/nexwarden/config.toml", mode = "640", config = "noreplace" },
+    { source = "target/release/man/*.1", dest = "/usr/share/man/man1/", mode = "644", doc = true },
+    { source = "target/release/completions/nexwarden.bash", dest = "/usr/share/bash-completion/completions/nexwarden", mode = "644" },
+    { source = "target/release/completions/_nexwarden", dest = "/usr/share/zsh/site-functions/_nexwarden", mode = "644" },
+    { source = "target/release/completions/nexwarden.fish", dest = "/usr/share/fish/vendor_completions.d/nexwarden.fish", mode = "644" },
+    { source = "../docs/*.md", dest = "/usr/share/doc/nexwarden/", mode = "644", doc = true },
+    { source = "../LICENSE-APACHE", dest = "/usr/share/licenses/nexwarden/LICENSE-APACHE", mode = "644", doc = true },
+    { source = "../LICENSE-GPL2", dest = "/usr/share/licenses/nexwarden/LICENSE-GPL2", mode = "644", doc = true },
+    { source = "../LICENSE-MIT", dest = "/usr/share/licenses/nexwarden/LICENSE-MIT", mode = "644", doc = true },
+]
 
 [lints]
 workspace = true

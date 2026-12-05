@@ -1,0 +1,4 @@
+# The container image (packaging/container/Dockerfile) needs only these.
+*
+!target/image/
+!packaging/container/

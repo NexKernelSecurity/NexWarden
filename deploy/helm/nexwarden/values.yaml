@@ -1,0 +1,61 @@
+# NexWarden Helm chart (docs/INSTALL.md, "Kubernetes"). The agent runs on every
+# node as a privileged DaemonSet: it loads eBPF programs into the host kernel and
+# attributes host-wide network connections to processes.
+
+image:
+  repository: ghcr.io/nexkernelsecurity/nexwarden
+  # Defaults to "v" + the chart's appVersion (the release tag). Prefer pinning a digest (docs/VERIFY.md).
+  tag: ""
+  digest: ""                      # e.g. "sha256:..."; takes precedence over tag
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Agent configuration, rendered to /etc/nexwarden/config.toml. Every key is
+# documented in docs/CONFIG.md; anything not set here keeps its default.
+# Write integers as integers (e.g. 16777216), not in exponent notation.
+config:
+  agent:
+    # learn | audit | enforce. Only enforce blocks traffic, so the chart never
+    # defaults to it: choose it explicitly once a policy is in place. A mode set
+    # later with `nexwarden mode` is kept in the node's state directory and wins
+    # over this value until cleared (docs/CLI.md).
+    mode: learn
+    # detach: the programs go when the pod goes (fail open). keep would leave
+    # enforcement pinned in the kernel while the pod restarts.
+    on_exit: detach
+  enrich:
+    host_root: /host              # the node's / is mounted read-only here
+
+# Optional policy (docs/POLICY.md), mounted at /etc/nexwarden/policy.yaml. Empty: no
+# policy, every process allowed.
+policy: ""
+
+# Host directory for the agent's state (learned identities, flows, decisions,
+# the persisted mode). Survives pod restarts and upgrades.
+stateHostPath: /var/lib/nexwarden
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector:
+  kubernetes.io/os: linux
+# Run on every node, control plane included.
+tolerations:
+  - operator: Exists
+affinity: {}
+priorityClassName: system-node-critical
+podAnnotations: {}
+podLabels: {}
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+serviceAccount:
+  create: true
+  name: ""

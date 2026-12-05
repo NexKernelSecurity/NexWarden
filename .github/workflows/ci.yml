@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: jobs that need more ask for it.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -19,7 +23,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -37,9 +41,9 @@ jobs:
   supply-chain:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-audit
       - run: cargo audit
@@ -49,7 +53,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup
@@ -63,7 +67,7 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           tools: cargo-llvm-cov
@@ -73,7 +77,7 @@ jobs:
       - if: always()
         run: cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: |
@@ -88,7 +92,7 @@ jobs:
     env:
       AYA_BUILD_SKIP: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           ebpf: "false"
@@ -105,7 +109,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup
@@ -121,8 +125,52 @@ jobs:
       - if: always()
         run: cat target/bench/results.md >> "$GITHUB_STEP_SUMMARY" || true
       - if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench
           path: target/bench/results.*
           if-no-files-found: ignore
+
+  # The release packages install, configure and remove cleanly (x86_64; release.yml
+  # also tests aarch64), and the container image starts.
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: dist
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.2
+      - run: cargo install --locked cargo-zigbuild@0.24.1 cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+      - run: cargo xtask dist x86_64-unknown-linux-musl
+      - run: packaging/test-packages.sh "$PWD/target/dist" x86_64
+      - name: Container image starts and attaches
+        run: |
+          mkdir -p target/image/amd64
+          for b in nexwardend nexwarden; do install -m 0755 target/dist/$b-*-x86_64-linux target/image/amd64/$b; done
+          docker build -t nexwarden:ci -f packaging/container/Dockerfile .
+          sudo mkdir -p /sys/fs/bpf
+          docker run -d --name nw --user 0 --privileged --pid host --network host --cgroupns host --read-only \
+            -v /:/host:ro -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/cgroup:/sys/fs/cgroup \
+            -v /sys/kernel/tracing:/sys/kernel/tracing -v /sys/kernel/debug:/sys/kernel/debug \
+            --tmpfs /run/nexwarden --tmpfs /var/lib/nexwarden nexwarden:ci
+          for _ in $(seq 30); do docker exec nw nexwarden status && break; sleep 2; done
+          docker exec nw nexwarden status | grep -E '^Mode: +learn'
+          docker logs nw 2>&1 | tail -20
+          docker rm -f nw
+
+  # The Helm chart lints, and deploy/kubernetes/nexwarden.yaml is its current rendering.
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - run: helm lint --strict deploy/helm/nexwarden
+      - run: deploy/kubernetes/render.sh && git diff --exit-code deploy/kubernetes/
+      - name: The chart refuses an unknown mode
+        run: "! helm template x deploy/helm/nexwarden --set config.agent.mode=block"
