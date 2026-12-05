@@ -5,7 +5,7 @@
 
 Each platform boots in a VM and runs the full integration suite (`cargo xtask integration-test`): attribution, alerts and export, enforcement, learn -> generate -> enforce, `dns:` rules and the control plane. Distro images also run the packaged systemd unit. Reproduce one row with `cargo xtask kernel-test <target>`.
 
-Last run: 2026-12-04 ([workflow run](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47445653569)).
+Last run: 2026-12-05 ([workflow run](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47520350784)).
 
 | Platform | Target | Kernel | Result | BTF | BPF LSM active | Failed phases |
 |---|---|---|---|---|---|---|
@@ -17,7 +17,7 @@ Last run: 2026-12-04 ([workflow run](https://github.com/NexKernelSecurity/NexWar
 | Ubuntu 22.04 LTS | `ubuntu-22.04` | 5.15.0-203-generic | ✅ pass | yes | no | - |
 | Ubuntu 24.04 LTS | `ubuntu-24.04` | 6.8.0-147-generic | ✅ pass | yes | no | - |
 | Debian 12 | `debian-12` | 6.1.0-57-amd64 | ✅ pass | yes | yes | - |
-| Rocky Linux 9 (RHEL 9 kernel) | `rocky-9` | 5.14.0-741.22.1.el9_9.x86_64 | ❌ fail | yes | yes | learn-generate-enforce |
+| Rocky Linux 9 (RHEL 9 kernel) | `rocky-9` | 5.14.0-741.22.1.el9_9.x86_64 | ✅ pass | yes | yes | - |
 
 ## Kernel features
 
@@ -37,10 +37,6 @@ As the agent detected them at start (`nexwarden status`).
 | ring_buffer | yes | yes | yes | yes | yes | yes | yes | yes | yes |
 | tcx | no | no | yes | yes | yes | no | yes | no | yes |
 | user_ringbuf | no | yes | yes | yes | yes | no | yes | yes | yes |
-
-## Failures
-
-- `rocky-9` learn-generate-enforce: diff of the generated policy blocks learned traffic: Replayed 27 flows observed by nexwardend against /tmp/nexwarden-it/generated.yaml (it-learned): WOULD BLOCK 8 flows (8 connections): CONNS  LAST SEEN             EXECUTABLE         USER    DIR       PROTO  PEER                                     
 
 ## Targets
 
