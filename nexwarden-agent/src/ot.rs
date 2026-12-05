@@ -47,7 +47,7 @@ mod tests {
             let path = f.unwrap().path();
             let text = std::fs::read_to_string(&path).unwrap();
             let pack: nexwarden_policy::model::RulePackFile =
-                serde_yaml_ng::from_str(&text).unwrap();
+                serde_saphyr::from_str(&text).unwrap();
             for g in &pack.guards {
                 for (p, ranges) in [(proto::TCP, &g.tcp), (proto::UDP, &g.udp)] {
                     for port in ranges.iter().flat_map(|r| r.lo..=r.hi) {

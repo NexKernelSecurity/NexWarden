@@ -4,7 +4,7 @@ expression: "cli(&s, &[\"--yaml\", \"events\", \"--follow\", \"--verdict\", \"de
 ---
 exit: 0
 ---
-time: 2026-11-30T00:53:21Z
+time: "2026-11-30T00:53:21Z"
 tgid: 977
 comm: curl
 exe: /usr/bin/curl
@@ -19,4 +19,4 @@ mode: enforce
 flags:
 - would_deny
 - no_rule
-json: '{}'
+json: "{}"

@@ -8,7 +8,7 @@ identities:
   exe: /opt/historian/bin/collector
   sha256: abababababababababababababababababababababababababababababababab
   unit: historian.service
-  image: ''
+  image: ""
   user: scada
   partial: false
   first_seen_ms: 1796000000000
@@ -17,9 +17,9 @@ identities:
   last_seen_ms: 1796000005000
 - id: 7
   exe: /usr/bin/curl
-  sha256: ''
-  unit: ''
-  image: ''
+  sha256: ""
+  unit: ""
+  image: ""
   user: root
   partial: true
   first_seen_ms: 1796000000000

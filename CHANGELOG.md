@@ -4,6 +4,14 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- YAML is parsed and written with serde-saphyr (pure Rust, maintained) instead of serde_yaml_ng, which depended on the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449). Every policy in the repository and the fuzz corpus loads to the same result, with two differences:
+  - a port with a leading zero (`ports: [061]`) is now rejected instead of read as 61, since YAML 1.1 reads it as octal;
+  - a parse error now points at the exact value (line and column) and no longer starts with the field path (`rules[0]:`).
+
+  CLI YAML output (`-o yaml`) now quotes strings with double quotes (`""`, `"2026-11-30T00:53:21Z"`).
+
 ### Fixed
 
 - `install.sh` no longer says the agent is running when the package did not start it (no systemd, or enforce mode already selected); it says how to start it instead.

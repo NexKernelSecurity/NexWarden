@@ -182,7 +182,7 @@ const BLOCKED_HEAD: [&str; 8] = [
 
 /// A loaded policy as one file (includes resolved), for `policy apply`.
 fn flatten(p: &nexwarden_policy::Policy) -> R<String> {
-    serde_yaml_ng::to_string(&policy_file(p)).map_err(|e| Fail::new(exit::ERROR, e.to_string()))
+    serde_saphyr::to_string(&policy_file(p)).map_err(|e| Fail::new(exit::ERROR, e.to_string()))
 }
 
 /// A loaded policy as a policy file without includes.
@@ -218,7 +218,7 @@ pub fn render_error(format: Format, f: &Fail) -> String {
         Format::Human => format!("error: {}\n", f.msg),
         Format::Json => format!("{v}\n"),
         Format::Yaml => {
-            serde_yaml_ng::to_string(&v).unwrap_or_else(|_| format!("error: {}\n", f.msg))
+            serde_saphyr::to_string(&v).unwrap_or_else(|_| format!("error: {}\n", f.msg))
         }
     }
 }
