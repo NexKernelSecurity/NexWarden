@@ -675,7 +675,9 @@ fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
         let Some(b) = find(&format!("base/{mode}"), &l["rate"]) else {
             continue;
         };
-        for (field, floor) in [("agent_cpu_pct", 2.0), ("agent_peak_rss_mib", 2.0)] {
+        // CPU at 10,000/s swung by 2-3 points between head and base with an
+        // identical agent binary (PR #4, three runs; base itself ranged 14-33%).
+        for (field, floor) in [("agent_cpu_pct", 5.0), ("agent_peak_rss_mib", 2.0)] {
             checks.push((
                 format!("{mode} {}/s {field}", l["rate"]),
                 l[field].as_f64().unwrap_or(f64::NAN),
@@ -742,10 +744,10 @@ mod tests {
         assert_eq!(compare(&results(17.0, 10.0), 10.0).1, 1);
         // Overhead 4 -> 5 µs: +25% but under the floor (noise).
         assert_eq!(compare(&results(15.0, 10.0), 10.0).1, 0);
-        // CPU 10 -> 12.5 %: +25% and 2.5 points.
-        assert_eq!(compare(&results(14.0, 12.5), 10.0).1, 1);
-        // CPU 10 -> 11.5 %: +15% but under the 2-point floor (noise).
-        assert_eq!(compare(&results(14.0, 11.5), 10.0).1, 0);
+        // CPU 10 -> 15.5 %: +55% and 5.5 points.
+        assert_eq!(compare(&results(14.0, 15.5), 10.0).1, 1);
+        // CPU 10 -> 14.5 %: +45% but under the 5-point floor (noise).
+        assert_eq!(compare(&results(14.0, 14.5), 10.0).1, 0);
         // CPU 10 -> 10.9 %: under 10%.
         assert_eq!(compare(&results(14.0, 10.9), 10.0).1, 0);
     }

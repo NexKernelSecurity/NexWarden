@@ -46,8 +46,9 @@ agent, so the agent classifies it from its exec like any other process.
   - agent peak RSS.
 
   Each metric also has a noise floor, and a change smaller than the floor never
-  fails the gate: 2 µs for p50 latency and 5 µs for p99 (the tail jitters more), 2 CPU percentage points, 2 MiB of RSS. Shared
-  runners jitter by about that much. Both agents running on one machine in one job
+  fails the gate: 2 µs for p50 latency and 5 µs for p99 (the tail jitters more), 5 CPU percentage points (at 10,000/s an unchanged agent
+  measured 2-3 points apart from itself), 2 MiB of RSS. Shared runners jitter by
+  about that much. Both agents running on one machine in one job
   is what makes a 10% gate workable on shared hardware.
 
 Each connection produces several events: socket creation on both ends, the
