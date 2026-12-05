@@ -71,8 +71,10 @@ and link it to the repository.
 
 **Scorecard's branch-protection check** needs a fine-grained token with read
 access to Administration, stored as the `SCORECARD_TOKEN` secret. Without it that
-check is skipped. Results appear under Security → Code scanning; once the
-repository is public, they are also published to the Scorecard API.
+check is skipped. Results appear under Security → Code scanning and are
+published to the Scorecard API. While the repository is private the workflow
+skips the analysis: the workflow token cannot read a private repository for
+Scorecard, and code scanning is off.
 
 ## Supply-chain conventions
 

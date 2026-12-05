@@ -217,6 +217,10 @@ jobs:
       base64-subjects: ${{ needs.release.outputs.hashes }}
       upload-assets: true
       provenance-name: nexwarden-${{ github.ref_name }}.intoto.jsonl
+      # The generator refuses a private repository unless told that the public
+      # Rekor log may record its name (cosign's signatures already do). Harmless
+      # once the repository is public.
+      private-repository: true
 
   image-provenance:
     needs: image
@@ -229,5 +233,6 @@ jobs:
       image: ghcr.io/nexkernelsecurity/nexwarden
       digest: ${{ needs.image.outputs.digest }}
       registry-username: ${{ github.actor }}
+      private-repository: true
     secrets:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
