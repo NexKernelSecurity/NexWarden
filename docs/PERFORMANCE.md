@@ -51,6 +51,15 @@ agent, so the agent classifies it from its exec like any other process.
   about that much. Both agents running on one machine in one job
   is what makes a 10% gate workable on shared hardware.
 
+  On public GitHub runners even the medians are not enough: in one run the
+  unchanged base agent's p50 overhead was 12% apart between audit and enforce. So
+  the gate runs 5 rounds instead of 3, and a metric fails only if, in addition,
+  every round of the PR's agent is worse than every round of the base's (for
+  latency, each round's overhead over that round's `none`). An unchanged agent
+  lands in that order by chance 1 time in 252; a real regression does every
+  round. The compare output marks a metric that passed only for this reason as
+  `noise (rounds overlap)`.
+
 Each connection produces several events: socket creation on both ends, the
 outbound connect, the accept. At 50,000 connections/s the agent processes about
 150,000 events/s.
