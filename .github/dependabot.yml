@@ -14,5 +14,8 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: docker
-    directory: /packaging/container
+    directories: ["/packaging/container", "/examples/ot-lab"]
+    schedule: {interval: weekly}
+  - package-ecosystem: pip
+    directory: /examples/ot-lab
     schedule: {interval: weekly}
