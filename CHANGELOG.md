@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- `install.sh` no longer says the agent is running when the package did not start it (no systemd, or enforce mode already selected); it says how to start it instead.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
