@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-05
+
 ### Added
 
 - Installation and supply chain (docs/INSTALL.md, docs/VERIFY.md, docs/RELEASING.md):
