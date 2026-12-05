@@ -111,10 +111,22 @@ elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install "$
 else rpm -Uvh "$tmp/$pkg"
 fi
 
-cat <<'MSG'
+# The package only starts the agent under systemd, and never in enforce mode.
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nexwardend 2>/dev/null; then
+    cat <<'MSG'
 
 NexWarden is installed and running in learn mode: it records which processes use
 the network and blocks nothing.
+MSG
+else
+    cat <<'MSG'
+
+NexWarden is installed but not running: either there is no systemd here, or
+enforce mode is already selected on this host (see the messages above).
+Start it with: systemctl start nexwardend
+MSG
+fi
+cat <<'MSG'
   nexwarden status           # agent health (members of the nexwarden group, or root)
   nexwarden doctor           # kernel feature check
   nexwarden policy generate  # after learning, a policy to review (docs/POLICY.md)
