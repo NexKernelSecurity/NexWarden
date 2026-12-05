@@ -1093,6 +1093,20 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The configs the packages and the container image ship are valid and never
+    /// start in a mode that blocks traffic (docs/INSTALL.md).
+    #[test]
+    fn shipped_configs_start_in_learn_mode() {
+        for text in [
+            include_str!("../../packaging/config.toml"),
+            include_str!("../../packaging/container/config.toml"),
+        ] {
+            let c = Config::parse(text).unwrap();
+            assert_eq!(c.agent.mode, Mode::Learn);
+            assert_eq!(c.agent.unknown_action, UnknownAction::Allow);
+        }
+    }
+
     /// The ```toml block in docs/CONFIG.md must be exactly the defaults.
     #[test]
     fn documented_default_matches_code() {

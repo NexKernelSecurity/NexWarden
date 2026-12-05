@@ -1,0 +1,106 @@
+# Privileged on purpose: the agent loads eBPF programs into the node's kernel and
+# attaches them to the root cgroup (docs/PRIVILEGES.md, docs/INSTALL.md).
+# - hostPID: event pids are host pids, and identities are read from the host /proc.
+# - hostNetwork: the DNS sniffer sees the node's DNS traffic.
+# - /host: the node's root filesystem, read-only (users, binaries to hash, container state).
+# - /sys/fs/bpf: pinned maps survive pod restarts (Bidirectional, so pins are made on the host).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "nexwarden.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nexwarden.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "nexwarden.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "nexwarden.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "nexwarden.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      # Give the agent time to detach its programs cleanly.
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: nexwardend
+          image: {{ include "nexwarden.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/nexwarden/config.toml"]
+          securityContext:
+            # The image defaults to an unprivileged user; the agent needs root.
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            privileged: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nexwarden, readOnly: true}
+            - {name: state, mountPath: /var/lib/nexwarden}
+            - {name: run, mountPath: /run/nexwarden}
+            - {name: tmp, mountPath: /tmp}
+            - {name: host-root, mountPath: /host, readOnly: true, mountPropagation: HostToContainer}
+            - {name: bpffs, mountPath: /sys/fs/bpf, mountPropagation: Bidirectional}
+            - {name: cgroup, mountPath: /sys/fs/cgroup}
+            - {name: tracefs, mountPath: /sys/kernel/tracing}
+            - {name: debugfs, mountPath: /sys/kernel/debug}
+            - {name: securityfs, mountPath: /sys/kernel/security, readOnly: true}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "nexwarden.fullname" . }}
+        - name: state
+          hostPath: {path: {{ .Values.stateHostPath }}, type: DirectoryOrCreate}
+        - name: run
+          emptyDir: {medium: Memory}
+        - name: tmp
+          emptyDir: {}
+        - name: host-root
+          hostPath: {path: /, type: Directory}
+        - name: bpffs
+          hostPath: {path: /sys/fs/bpf, type: Directory}
+        - name: cgroup
+          hostPath: {path: /sys/fs/cgroup, type: Directory}
+        - name: tracefs
+          hostPath: {path: /sys/kernel/tracing, type: Directory}
+        - name: debugfs
+          hostPath: {path: /sys/kernel/debug, type: Directory}
+        - name: securityfs
+          hostPath: {path: /sys/kernel/security, type: Directory}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

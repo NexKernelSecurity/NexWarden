@@ -48,6 +48,19 @@ agent's maps, programs, links or pins: tools such as `bpftool map dump pinned
 
 The agent sends the watchdog ping only while the pipeline thread is making progress and the ring buffer reader is alive. A wedged pipeline is therefore restarted by systemd instead of silently dropping events.
 
+## Container and Kubernetes
+
+The container image runs as an unprivileged user by default, which is enough for
+the CLI. The agent's DaemonSet (deploy/helm/nexwarden,
+deploy/kubernetes/nexwarden.yaml) runs it as uid 0 with `privileged: true`,
+`hostPID` and `hostNetwork`. A pod with only the capabilities listed above can
+work on some runtimes, but whether `bpf()` and `perf_event_open` get through
+depends on the runtime's default seccomp and AppArmor profiles, so the chart uses
+`privileged` to work on every runtime. The agent's capability check and its drop to the
+runtime set work the same way inside the pod, but the systemd sandbox below does
+not apply. [INSTALL.md](INSTALL.md) explains each host mount, and
+[THREAT-MODEL.md](THREAT-MODEL.md) covers what that exposes.
+
 ## What the agent can and cannot do
 
 **Can:**

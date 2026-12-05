@@ -46,8 +46,9 @@ agent, so the agent classifies it from its exec like any other process.
   - agent peak RSS.
 
   Each metric also has a noise floor, and a change smaller than the floor never
-  fails the gate: 2 µs for p50 latency and 5 µs for p99 (the tail jitters more), 2 CPU percentage points, 2 MiB of RSS. Shared
-  runners jitter by about that much. Both agents running on one machine in one job
+  fails the gate: 2 µs for p50 latency and 5 µs for p99 (the tail jitters more), 5 CPU percentage points (at 10,000/s an unchanged agent
+  measured 2-3 points apart from itself), 2 MiB of RSS. Shared runners jitter by
+  about that much. Both agents running on one machine in one job
   is what makes a 10% gate workable on shared hardware.
 
 Each connection produces several events: socket creation on both ends, the
@@ -110,6 +111,51 @@ namespace (see CLAUDE.md, "Kernel support"). The CI runner measures both modes.
   connection.
 - **Caveat.** WSL2 adds a hypervisor and a shared host. Use these figures for
   order of magnitude, not as a bare-metal number.
+
+### musl release build versus glibc
+
+Release binaries are static musl builds ([INSTALL.md](INSTALL.md)), while every
+other table on this page measures a glibc `cargo build --release`.
+
+**How it was measured.** Both builds of the same source were run side by side,
+interleaved in the same rounds:
+- machine: the WSL2 laptop above;
+- date: 2026-12-05;
+- command: `nexwarden-bench run --agent glibc=<target>/release/nexwardend
+  --agent musl=<target>/x86_64-unknown-linux-musl/release/nexwardend --modes audit`
+  (the musl binary is the one from `cargo xtask dist`);
+- defaults: 3 rounds, 20,000 samples, 10 s steps.
+
+connect() latency (µs):
+
+| Configuration | p50 | p99 | mean | p50 overhead | p99 overhead |
+|---|---|---|---|---|---|
+| none | 31.1 | 47.7 | 32.1 | - | - |
+| glibc/audit | 54.3 | 98.8 | 57.1 | +23.2 | +51.1 |
+| musl/audit | 54.3 | 96.6 | 56.3 | +23.2 | +48.9 |
+
+Load:
+
+| Configuration | Target /s | Agent CPU % | Generator CPU % | Agent RSS MiB | Events | Drops |
+|---|---|---|---|---|---|---|
+| glibc/audit | 1,000 | 3.8 | 11.7 | 52.3 | 30,016 | 0 |
+| musl/audit | 1,000 | 4.2 | 11.5 | 48.6 | 30,021 | 0 |
+| glibc/audit | 10,000 | 40.4 | 102.1 | 52.3 | 300,015 | 0 |
+| musl/audit | 10,000 | 44.5 | 106.0 | 48.6 | 300,015 | 0 |
+| glibc/audit | 50,000 | 79.7 | 452.8 | 52.4 | 1,500,025 | 0 |
+| musl/audit | 50,000 | 81.1 | 452.0 | 48.6 | 1,500,014 | 0 |
+
+**Reading it.**
+- **Latency is unaffected.** The eBPF programs, which the connecting process
+  pays for, are the same object in both builds.
+- **CPU.** The musl agent uses up to about 10% more CPU in userspace, from musl's
+  slower allocator: +4.1 points of one core at 10,000 connections/s, and +0.4
+  and +1.4 points at the other rates.
+- **Memory.** It uses about 4 MiB less.
+- **No loss** at any rate in either build.
+
+If the CPU difference ever matters, a faster allocator (for example mimalloc as
+`#[global_allocator]`) closes it, at the cost of a C dependency.
 
 ### GitHub Actions runner (audit and enforce)
 

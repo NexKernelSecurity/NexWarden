@@ -7,6 +7,10 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
 
+# Least privilege: jobs that need more ask for it.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -19,21 +23,21 @@ jobs:
       matrix:
         target: [mbap, policy, event, config]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           ebpf: "false"
           tools: cargo-fuzz
           cache-key: fuzz
       - run: rustup toolchain install "$NIGHTLY" --profile minimal
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - run: cargo xtask fuzz --secs 900 ${{ matrix.target }}
       - if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/

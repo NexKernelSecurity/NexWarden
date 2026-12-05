@@ -6,6 +6,25 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Added
 
+- Installation and supply chain (docs/INSTALL.md, docs/VERIFY.md, docs/RELEASING.md):
+  - **Release builds** (`cargo xtask dist`): fully static musl binaries for x86_64 and aarch64, cross-compiled with cargo-zigbuild, with the eBPF object embedded in `nexwardend`. The same binaries go into a tarball, a .deb and an .rpm. The builds are reproducible: commit timestamps, a locked dependency graph, a deterministic tarball.
+  - **Packages** (cargo-deb, cargo-generate-rpm) install:
+    - both binaries, the systemd unit, the `nexwarden` group (sysusers);
+    - a learn-mode default config, kept on upgrade;
+    - man pages, shell completions and docs.
+
+    On a fresh install, the agent starts in learn mode. If an earlier config or a persisted mode says enforce, the agent is enabled but not started. Removing the package stops the agent and removes its pins, so no program stays attached. `packaging/test-packages.sh` tests install, upgrade, remove and purge on Debian 12, Ubuntu 22.04 and Rocky 9.
+  - **Container image** `ghcr.io/nexkernelsecurity/nexwarden`: distroless/static base pinned by digest, non-root by default, amd64 and arm64.
+  - **Kubernetes:** a Helm chart (`deploy/helm/nexwarden`, mode validated by its schema, learn by default) and a privileged DaemonSet manifest rendered from it (`deploy/kubernetes/nexwarden.yaml`). Every host mount is documented.
+  - **`release.yml`** runs on version tags:
+    - builds twice on separate runners and requires identical output;
+    - tests the packages on both architectures;
+    - generates CycloneDX and SPDX SBOMs with syft;
+    - signs every file, `SHA256SUMS` and the image with cosign keyless (GitHub OIDC);
+    - publishes SLSA level 3 provenance with slsa-github-generator.
+  - **`install.sh`** detects the distribution and architecture, and verifies the cosign signature of `SHA256SUMS` (identity: the release workflow at that tag) and the package checksum. It refuses to install if either check fails.
+  - **OpenSSF Scorecard** (`scorecard.yml`). Every action is pinned by commit SHA. Every workflow has least-privilege token permissions. Dependabot updates cargo, actions and the base image. The bpf-linker download is checked against its SHA-256. docs/RELEASING.md gives the branch-protection settings.
+  - CI: `packages` and `helm` jobs on every PR.
 - CI and testing (docs/TESTING.md):
   - `cargo xtask test --all` runs every CI check locally: static checks, unit tests, soak, coverage, fuzzing, the kernel matrix, the OT lab and the benchmark. It ends with a summary. Every CI job calls an xtask command.
   - **Kernel matrix** (`kernel-matrix.yml`, `cargo xtask kernel-test <target>`): the integration suite runs in VMs on the following kernels. Results are published to docs/COMPATIBILITY.md (`cargo xtask compat-report`).

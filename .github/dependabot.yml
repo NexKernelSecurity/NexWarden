@@ -1,0 +1,18 @@
+# Weekly dependency updates. Pinned action SHAs are updated with their version comment.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/fuzz"]
+    schedule: {interval: weekly}
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/setup"]
+    schedule: {interval: weekly}
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /packaging/container
+    schedule: {interval: weekly}

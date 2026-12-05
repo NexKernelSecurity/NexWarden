@@ -24,6 +24,10 @@ on:
     - cron: "0 3 * * 1" # weekly: distro images and kernels move under us
   workflow_dispatch:
 
+# Least privilege: jobs that need more ask for it.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   MUSL: target/x86_64-unknown-linux-musl/release
@@ -36,7 +40,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
       - uses: ./.github/actions/setup
         with:
@@ -44,7 +48,7 @@ jobs:
       - run: rustup target add x86_64-unknown-linux-musl
       - name: Static guest binaries
         run: cargo build --release --target x86_64-unknown-linux-musl -p nexwarden-agent -p nexwarden-cli -p xtask
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guest-bins
           path: |
@@ -61,8 +65,8 @@ jobs:
       matrix:
         target: ["linux-5.15", "linux-6.1", "linux-6.6", "linux-6.12", "linux-stable", "ubuntu-22.04", "ubuntu-24.04", "debian-12", "rocky-9"]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest-bins
           path: ${{ env.MUSL }}
@@ -87,7 +91,7 @@ jobs:
       - name: Cache key (cloud images refresh monthly)
         id: key
         run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/vm/*.img
@@ -96,12 +100,12 @@ jobs:
           key: vm-${{ matrix.target }}-${{ hashFiles('xtask/src/matrix.rs') }}-${{ steps.key.outputs.month }}
       - run: ${{ env.MUSL }}/xtask kernel-test ${{ matrix.target }} --no-build
       - if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat-${{ matrix.target }}
           path: target/compat/${{ matrix.target }}.json
       - if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: console-${{ matrix.target }}
           path: |
@@ -117,19 +121,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest-bins
           path: ${{ env.MUSL }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: compat-*
           path: target/compat
           merge-multiple: true
       - run: chmod +x "$MUSL/xtask" && "$MUSL/xtask" compat-report --dir target/compat --out docs/COMPATIBILITY.md
       - run: cat docs/COMPATIBILITY.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compatibility
           path: docs/COMPATIBILITY.md

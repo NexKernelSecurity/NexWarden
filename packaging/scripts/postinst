@@ -1,0 +1,51 @@
+#!/bin/sh
+# NexWarden post-install, shared by the .deb (postinst configure [old-version])
+# and the .rpm (%post 1 = install, 2 = upgrade).
+#
+# A fresh install starts the agent in learn mode: it observes and never blocks.
+# It is not started if anything on the host already selects enforce mode (a config
+# or `nexwarden mode` override kept from an earlier install): only an operator
+# turns enforcement on. An upgrade restarts a running agent in the mode it had.
+set -e
+
+case "$1" in
+    configure) if [ -n "$2" ]; then action=upgrade; else action=install; fi ;;
+    1) action=install ;;
+    2) action=upgrade ;;
+    *) exit 0 ;;
+esac
+
+# Members of the nexwarden group may use the read-only CLI commands.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers nexwarden.conf || true
+fi
+if ! getent group nexwarden >/dev/null 2>&1; then
+    groupadd --system nexwarden || true
+fi
+
+# No systemd running (container build, chroot): nothing to start.
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload || true
+
+if [ "$action" = upgrade ]; then
+    systemctl try-restart nexwardend.service || true
+    exit 0
+fi
+
+conf=/etc/nexwarden/config.toml
+state=$(sed -n 's/^[[:space:]]*state_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$conf" 2>/dev/null | head -n 1)
+override="${state:-/var/lib/nexwarden}/mode"
+if grep -Eq '^[[:space:]]*mode[[:space:]]*=[[:space:]]*"enforce"' "$conf" 2>/dev/null ||
+    grep -qx enforce "$override" 2>/dev/null; then
+    systemctl enable nexwardend.service || true
+    echo "nexwarden: enforce mode is selected on this host ($conf or $override)." >&2
+    echo "nexwarden: not starting it from the package; start it yourself: systemctl start nexwardend" >&2
+    exit 0
+fi
+
+if systemctl enable --now nexwardend.service; then
+    echo "nexwarden: nexwardend is running in learn mode (observes, never blocks). Status: nexwarden status"
+else
+    echo "nexwarden: nexwardend did not start; run 'nexwarden doctor' and 'journalctl -u nexwardend'." >&2
+fi
+exit 0

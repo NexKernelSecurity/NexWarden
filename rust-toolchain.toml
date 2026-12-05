@@ -5,6 +5,7 @@
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]
-# Static binaries for `cargo xtask vm-test` (guests run older glibc).
-targets = ["x86_64-unknown-linux-musl"]
+# Static binaries: `cargo xtask vm-test` (guests run older glibc) and the release
+# builds (`cargo xtask dist`, docs/RELEASING.md).
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 profile = "minimal"

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: nexwarden
+description: NexWarden process-aware network defense agent, one privileged pod per node (docs/INSTALL.md)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/NexKernelSecurity/NexWarden
+sources:
+  - https://github.com/NexKernelSecurity/NexWarden
+keywords: [ebpf, security, network, ot, ics]

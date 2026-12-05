@@ -1,0 +1,11 @@
+# NexWarden agent configuration for the container image and the Kubernetes
+# DaemonSet (docs/INSTALL.md). Every key is documented in docs/CONFIG.md. The Helm
+# chart replaces this file with a ConfigMap built from its values.
+
+[agent]
+mode = "learn"                  # learn | audit | enforce: only enforce blocks traffic
+on_exit = "detach"
+
+[enrich]
+# The host's root filesystem, mounted read-only (user names, container state).
+host_root = "/host"
