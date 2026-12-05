@@ -14,7 +14,24 @@ on:
 permissions: {}
 
 jobs:
+  # Scorecard cannot read a private repository with the workflow token, and code
+  # scanning is not enabled on it, so the analysis runs once the repository is
+  # public. Scheduled events carry no repository object, hence the API lookup.
+  visibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      private: ${{ steps.repo.outputs.private }}
+    steps:
+      - id: repo
+        run: echo "private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   analysis:
+    needs: visibility
+    if: needs.visibility.outputs.private == 'false'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
@@ -32,7 +49,7 @@ jobs:
           # Needs a repository secret with a read-only token to check branch
           # protection (docs/RELEASING.md); without it, that check is skipped.
           repo_token: ${{ secrets.SCORECARD_TOKEN || github.token }}
-          publish_results: ${{ !github.event.repository.private }}
+          publish_results: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scorecard
