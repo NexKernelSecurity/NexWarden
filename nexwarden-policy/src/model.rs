@@ -126,6 +126,12 @@ pub struct Selector {
 }
 
 /// A string that must not be empty (checked while parsing, so errors carry a position).
+/// A list written as nothing (`network:` with every entry commented out) is empty,
+/// as it was before the move to serde-saphyr, which rejects null for a sequence.
+fn null_as_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
 fn non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let s = String::deserialize(d)?;
     if s.trim().is_empty() {
@@ -304,9 +310,9 @@ impl<'de> Deserialize<'de> for Guard {
             name: String,
             #[serde(default)]
             description: Option<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             tcp: Vec<PortRange>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             udp: Vec<PortRange>,
             #[serde(default)]
             inspect: Option<Inspect>,
@@ -488,7 +494,7 @@ pub struct Rule {
     #[serde(default)]
     pub action: RuleAction,
     /// Allowed traffic. Empty: the selected processes may not use the network.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub network: Vec<Permission>,
 }
 
@@ -505,16 +511,28 @@ pub struct PolicyFile {
     /// Action for processes no rule selects.
     pub default_action: DefaultAction,
     /// RulePack files whose rules are added before this file's rules.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
     pub include: Vec<String>,
     /// Guards defined here (in addition to the packs').
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
     pub guards: Vec<Guard>,
     /// Guards that deny in enforce mode. Every other guard only flags (audit).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
     pub enforce_guards: Vec<String>,
     /// Rules.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub rules: Vec<Rule>,
 }
 
@@ -529,13 +547,21 @@ pub struct RulePackFile {
     /// Metadata.
     pub metadata: Metadata,
     /// Further packs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
     pub include: Vec<String>,
     /// Guards (audit-only until the policy lists them in `enforceGuards`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
     pub guards: Vec<Guard>,
     /// Rules.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub rules: Vec<Rule>,
 }
 

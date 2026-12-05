@@ -153,20 +153,31 @@ fn name_needle(text: &str, name: &str) -> String {
     format!("name: {name}")
 }
 
+/// The parser's message alone: no snippet and no position (we print the position
+/// ourselves), with control characters replaced, since the text can come from the file.
+fn yaml_message(e: &serde_saphyr::Error) -> String {
+    use serde_saphyr::{DefaultMessageFormatter, MessageFormatter};
+    let mut e = e;
+    while let serde_saphyr::Error::AliasError { error, .. }
+    | serde_saphyr::Error::WithSnippet { error, .. } = e
+    {
+        e = error;
+    }
+    DefaultMessageFormatter
+        .format_message(e)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn parse<T: serde::de::DeserializeOwned>(text: &str, file: &str) -> Result<T, Error> {
-    serde_yaml_ng::from_str(text).map_err(|e| {
-        let message = e.to_string();
-        // serde_yaml appends " at line L column C"; we put the position in front.
-        let message = message
-            .split(" at line ")
-            .next()
-            .unwrap_or(&message)
-            .to_owned();
+    serde_saphyr::from_str(text).map_err(|e| {
+        let message = yaml_message(&e);
         match e.location() {
             Some(l) => Error::Parse {
                 file: file.into(),
-                line: l.line(),
-                column: l.column(),
+                line: usize::try_from(l.line()).unwrap_or(usize::MAX),
+                column: usize::try_from(l.column()).unwrap_or(usize::MAX),
                 message,
             },
             None => Error::Syntax {
@@ -435,6 +446,38 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.starts_with("t.yaml:1:"), "{e}");
+    }
+
+    /// What the move from serde_yaml_ng to serde-saphyr kept or tightened.
+    #[test]
+    fn yaml_parser_edge_cases() {
+        // A list with every entry commented out is empty, as before.
+        let p = from_str(
+            &format!("{MIN}rules:\n  - name: x\n    selector: {{ exe: /bin/x }}\n    network:\n      # none yet\n"),
+            "t.yaml",
+        )
+        .unwrap();
+        assert!(p.rules[0].network.is_empty());
+        assert!(
+            from_str(&format!("{MIN}rules:\n"), "t.yaml")
+                .unwrap()
+                .rules
+                .is_empty()
+        );
+        // Leading zeros are ambiguous (octal in YAML 1.1): rejected, never read as 61 or 49.
+        let e = err(
+            "rules:\n  - name: x\n    selector: { exe: /bin/x }\n    network:\n      - { cidr: 10.0.0.0/8, ports: [061] }\n",
+        );
+        assert!(e.starts_with("t.yaml:9:"), "{e}");
+        // Duplicate keys are rejected, never resolved silently.
+        let e = err("rules:\n  - name: x\n    name: y\n    selector: { exe: /bin/x }\n");
+        assert!(e.contains("duplicate"), "{e}");
+        // Messages are one line: no snippet, the position only in front.
+        let e = err("rules:\n  - name: x\n    selector: { exe: curl }\n");
+        assert!(
+            !e.contains('\n') && e.matches("t.yaml:").count() == 1,
+            "{e}"
+        );
     }
 
     #[test]

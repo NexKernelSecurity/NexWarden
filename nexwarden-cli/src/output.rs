@@ -74,7 +74,7 @@ impl Out<'_> {
                 Ok(true)
             }
             Format::Yaml => {
-                write!(self.w, "{}", serde_yaml_ng::to_string(v)?)?;
+                write!(self.w, "{}", serde_saphyr::to_string(v)?)?;
                 Ok(true)
             }
         }
@@ -89,7 +89,7 @@ impl Out<'_> {
                 Ok(true)
             }
             Format::Yaml => {
-                write!(self.w, "---\n{}", serde_yaml_ng::to_string(v)?)?;
+                write!(self.w, "---\n{}", serde_saphyr::to_string(v)?)?;
                 Ok(true)
             }
         }
