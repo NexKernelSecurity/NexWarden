@@ -55,7 +55,9 @@ scripts() { # install command, reinstall-as-upgrade command, remove command
 
 run() { # image, install command
     echo "== $1"
-    docker run --rm --platform "$platform" --tmpfs /sys/fs/bpf -v "$dist:/dist:ro" "$1" sh -c "set -eux
+    # AppArmor's docker-default profile denies writes under /sys/fs/ (tmpfs included),
+    # where the maintainer scripts test creates and removes fake pins.
+    docker run --rm --platform "$platform" --security-opt apparmor=unconfined --tmpfs /sys/fs/bpf -v "$dist:/dist:ro" "$1" sh -c "set -eux
 $2
 $check
 $3"
