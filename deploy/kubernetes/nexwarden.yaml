@@ -81,7 +81,7 @@ spec:
         app.kubernetes.io/instance: nexwarden
         app.kubernetes.io/version: "0.1.1"
       annotations:
-        checksum/config: 21062fec1f094bd890fae9bfcd6ab9f92e00ac3a2d74518154d09e11a24ce631
+        checksum/config: 9d9cd15660cf00a157ff968e9386ee02206fa482b60fef5f7ed5f65acf367b3c
     spec:
       serviceAccountName: nexwarden
       automountServiceAccountToken: false
