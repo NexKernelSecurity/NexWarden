@@ -533,6 +533,67 @@ fn generated_policy_is_valid_and_allows_what_it_learned() {
     );
 }
 
+/// Found on Ubuntu 24.04: systemd-resolved's reply to one query's random source
+/// port was learned as that single port, so in enforce mode every later reply
+/// was denied and DNS broke host-wide.
+#[test]
+fn udp_replies_to_ephemeral_ports_allow_the_whole_range() {
+    let identity = ProcessIdentity {
+        exe: "/usr/lib/systemd/systemd-resolved".into(),
+        sha256: None,
+        unit: Some("systemd-resolved.service".into()),
+        container_image: None,
+        user: Some("systemd-resolve".into()),
+    };
+    let id = ObservedIdentity {
+        id: identity.id(),
+        identity,
+        partial: false,
+        first_seen_ms: NOW - DAY,
+    };
+    let flow = |peer: &str, port| ObservedFlow {
+        identity: id.id,
+        direction: Direction::Outbound,
+        protocol: proto::UDP,
+        peer: peer.parse().unwrap(),
+        port,
+        count: 1,
+        first_ms: NOW - 1000,
+        last_ms: NOW,
+    };
+    let obs = Observed {
+        now_ms: NOW,
+        flows: vec![flow("127.0.0.1", 58242), flow("10.0.2.3", 53)],
+        identities: vec![id.clone()],
+        names: vec![],
+    };
+    let yaml = generate(&obs, &Options::default());
+    assert!(
+        yaml.contains("protocol: udp, cidr: \"127.0.0.1/32\" }"),
+        "{yaml}"
+    );
+    // The upstream query to port 53 is not widened.
+    assert!(
+        yaml.contains("cidr: \"10.0.2.3/32\", ports: [53]"),
+        "{yaml}"
+    );
+    let policy = from_str(&yaml, "resolved.yaml").unwrap();
+    // The agent must accept it: a range would exceed the compiler's port limit.
+    compile(&policy, &[(id.id, id.identity.clone())], &|n, _| {
+        obs.addrs_of(n)
+    })
+    .unwrap();
+    let to = |ip: &str, port| Flow {
+        direction: Direction::Outbound,
+        protocol: proto::UDP,
+        port,
+        addr: addr16(ip.parse().unwrap()),
+    };
+    let eval = |f: &Flow| evaluate(&policy, &id.identity, f, &|n, _| obs.addrs_of(n));
+    assert_eq!(eval(&to("127.0.0.1", 40662)), Outcome::Allow);
+    assert_eq!(eval(&to("10.0.2.3", 40662)), Outcome::Deny);
+}
+
 #[test]
 fn empty_observation_generates_a_valid_policy() {
     let yaml = generate(

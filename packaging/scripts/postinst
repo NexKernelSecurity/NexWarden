@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
 # NexWarden post-install, shared by the .deb (postinst configure [old-version])
 # and the .rpm (%post 1 = install, 2 = upgrade).
 #

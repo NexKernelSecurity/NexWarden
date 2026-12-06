@@ -1304,7 +1304,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nexwarden-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aya",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "nexwarden-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hyper-util",
  "prost",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "nexwarden-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "nexwarden-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1385,14 +1385,14 @@ dependencies = [
 
 [[package]]
 name = "nexwarden-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "nexwarden-ebpf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aya-ebpf",
  "nexwarden-common",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "nexwarden-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -2989,7 +2989,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aya",

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
 # Renders deploy/kubernetes/nexwarden.yaml from the Helm chart with its default
 # values (CI fails if the committed file differs). Needs helm 3.
 set -eu

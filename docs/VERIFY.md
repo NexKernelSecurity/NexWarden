@@ -25,7 +25,7 @@ automatically.
 In the commands below, set the tag first:
 
 ```sh
-TAG=v0.1.0
+TAG=v0.1.1
 ID="https://github.com/NexKernelSecurity/NexWarden/.github/workflows/release.yml@refs/tags/$TAG"
 ISSUER=https://token.actions.githubusercontent.com
 ```
@@ -51,14 +51,14 @@ Each file you downloaded must say `OK`. A single file can also be checked agains
 its own bundle, without `SHA256SUMS`:
 
 ```sh
-cosign verify-blob --bundle nexwarden_0.1.0-1_amd64.deb.sigstore.json \
-  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" nexwarden_0.1.0-1_amd64.deb
+cosign verify-blob --bundle nexwarden_0.1.1-1_amd64.deb.sigstore.json \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" nexwarden_0.1.1-1_amd64.deb
 ```
 
 ## 3. Provenance: built from this repository, at this tag, by GitHub Actions
 
 ```sh
-slsa-verifier verify-artifact nexwarden_0.1.0-1_amd64.deb \
+slsa-verifier verify-artifact nexwarden_0.1.1-1_amd64.deb \
   --provenance-path nexwarden-$TAG.intoto.jsonl \
   --source-uri github.com/NexKernelSecurity/NexWarden --source-tag "$TAG"
 ```

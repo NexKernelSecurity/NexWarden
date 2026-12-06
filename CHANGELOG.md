@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Added
 
 - Open-source release material:
@@ -21,8 +23,11 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
   CLI YAML output (`-o yaml`) now quotes strings with double quotes (`""`, `"2026-11-30T00:53:21Z"`).
 
+- Packaging scripts and Dockerfiles carry SPDX license headers, like the rest of the source.
+
 ### Fixed
 
+- `policy generate` no longer learns a UDP reply as a single port. Outbound UDP to a port of 32768 or above, such as systemd-resolved answering a client's random source port, now allows UDP to that peer on any port. Before, the next reply went to a different port and was denied in enforce mode, which broke DNS for every program on hosts that resolve through `127.0.0.53` (Ubuntu's default). Regenerate policies learned with 0.1.0.
 - `install.sh` no longer says the agent is running when the package did not start it (no systemd, or enforce mode already selected); it says how to start it instead.
 
 ## [0.1.0] - 2026-12-05

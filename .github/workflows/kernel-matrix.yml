@@ -137,13 +137,17 @@ jobs:
         with:
           name: compatibility
           path: docs/COMPATIBILITY.md
+      # Through the contents API rather than git push: GitHub signs the commit, so
+      # it passes the "require signed commits" rule on main (docs/RELEASING.md).
       - name: Commit to main
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git diff --quiet docs/COMPATIBILITY.md && exit 0
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/COMPATIBILITY.md
-          git commit -m "docs: update kernel compatibility table"
-          git pull --rebase origin main
-          git push origin HEAD:main
+          path=docs/COMPATIBILITY.md
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=main" --jq .sha)
+          base64 -w0 "$path" > content.b64
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$path" \
+            -f message="docs: update kernel compatibility table" -f branch=main \
+            -f sha="$sha" -F content=@content.b64 >/dev/null

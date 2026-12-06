@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
 # NexWarden pre-removal, shared by the .deb (prerm remove|upgrade|...) and the
 # .rpm (%preun 0 = erase, 1 = upgrade). Only a removal stops the agent.
 set -e

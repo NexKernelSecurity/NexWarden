@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
 # NexWarden container image (docs/INSTALL.md): the static musl binaries from
 # `cargo xtask dist` on distroless/static (CA certificates, tzdata, /etc/passwd
 # with a nonroot user; no shell, no package manager). Built by release.yml with
