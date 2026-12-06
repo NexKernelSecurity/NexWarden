@@ -314,6 +314,7 @@ pub fn fuzz(secs: u64, targets: &[String]) -> anyhow::Result<()> {
     std::fs::create_dir_all(corpus.join("config"))?;
     let mut yamls = Vec::new();
     yaml_files(&root.join("policies"), &mut yamls);
+    yaml_files(&root.join("examples"), &mut yamls);
     yaml_files(&root.join("nexwarden-policy/testdata"), &mut yamls);
     for y in yamls {
         let rel = y

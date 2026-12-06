@@ -1,0 +1,36 @@
+name: DCO
+
+# Every commit in a pull request carries a Signed-off-by line matching its author
+# (Developer Certificate of Origin, CONTRIBUTING.md). Merge commits are skipped.
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  sign-off:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check sign-off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            want="Signed-off-by: $(git show -s --format='%an <%ae>' "$c")"
+            if ! git show -s --format=%B "$c" | grep -qxF "$want"; then
+              echo "::error::$(git show -s --format='%h %s' "$c"): missing \"$want\""
+              bad=1
+            fi
+          done
+          if [ "$bad" != 0 ]; then
+            echo "Sign off with 'git commit -s' (or 'git rebase --signoff $BASE' for all commits), then push again. See CONTRIBUTING.md."
+            exit 1
+          fi

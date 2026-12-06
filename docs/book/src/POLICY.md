@@ -1,0 +1,1 @@
+{{#include ../../POLICY.md}}

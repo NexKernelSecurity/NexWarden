@@ -1,7 +1,7 @@
 # Performance
 
 What NexWarden costs on a host: extra `connect()` latency, CPU and memory. The
-harness lives in [`bench/`](../bench/src/main.rs) and runs with one command:
+harness lives in [`bench/`](https://github.com/NexKernelSecurity/NexWarden/blob/main/bench/src/main.rs) and runs with one command:
 
 ```sh
 cargo xtask bench                        # measure (root: it loads the agent)

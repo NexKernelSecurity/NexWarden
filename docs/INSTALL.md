@@ -25,7 +25,7 @@ less install.sh                     # read it first
 sudo sh install.sh                  # latest release; or --version vX.Y.Z
 ```
 
-[`install.sh`](../install.sh) detects the distribution family (deb or rpm) and the
+[`install.sh`](https://github.com/NexKernelSecurity/NexWarden/blob/main/install.sh) detects the distribution family (deb or rpm) and the
 architecture, downloads the package, `SHA256SUMS` and its signature bundle, and:
 
 1. verifies with cosign that `SHA256SUMS` was signed by this repository's
@@ -37,10 +37,6 @@ If either check fails, it stops and installs nothing. If cosign is not installed
 it downloads a pinned cosign release and checks that binary's SHA-256, which is
 written in the script, before using it. `NEXWARDEN_BASE_URL` points it at a mirror
 of the release files; the signature check is the same.
-
-While the repository is private, release downloads need GitHub authentication, so
-the script works only once the repository is public. Until then, download the
-files with `gh release download` and follow [VERIFY.md](VERIFY.md).
 
 ## Packages
 
@@ -135,7 +131,7 @@ helm install nexwarden deploy/helm/nexwarden -n nexwarden
 kubectl -n nexwarden exec ds/nexwarden -- nexwarden status
 ```
 
-Without Helm, [`deploy/kubernetes/nexwarden.yaml`](../deploy/kubernetes/nexwarden.yaml)
+Without Helm, [`deploy/kubernetes/nexwarden.yaml`](https://github.com/NexKernelSecurity/NexWarden/blob/main/deploy/kubernetes/nexwarden.yaml)
 is the chart rendered with its defaults (namespace included):
 `kubectl apply -f deploy/kubernetes/nexwarden.yaml`. CI checks that it matches the
 chart.

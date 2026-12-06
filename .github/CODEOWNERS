@@ -1,0 +1,11 @@
+# Reviewers for each area (GOVERNANCE.md, MAINTAINERS.md). The last matching line wins.
+# Add area owners here as maintainers join.
+
+*                               @jxbani
+
+/nexwarden-ebpf/                @jxbani
+/nexwarden-common/              @jxbani
+/nexwarden-policy/              @jxbani
+/policies/packs/ot/             @jxbani
+/.github/                       @jxbani
+/packaging/                     @jxbani

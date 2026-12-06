@@ -6,7 +6,7 @@ NexWarden plugs into an existing security stack in two ways:
   sinks: a JSON lines file, syslog (RFC 5424 or CEF), Wazuh, Elasticsearch /
   OpenSearch, Splunk HEC, OpenTelemetry (OTLP/gRPC) and signed webhooks.
 - **Metrics**: a Prometheus endpoint, with a Grafana dashboard in
-  [deploy/grafana/nexwarden.json](../deploy/grafana/nexwarden.json).
+  [deploy/grafana/nexwarden.json](https://github.com/NexKernelSecurity/NexWarden/blob/main/deploy/grafana/nexwarden.json).
 
 Both are off by default. Export never affects enforcement: a sink that cannot
 start (unreadable token, bad CA file) is logged and skipped, and a slow or
@@ -133,7 +133,7 @@ protocol = "tcp"
 ```
 
 The same settings as syslog, with the `json` format Wazuh's JSON decoder
-expects. Install the decoder and rules from [deploy/wazuh/](../deploy/wazuh/README.md).
+expects. Install the decoder and rules from [deploy/wazuh/](https://github.com/NexKernelSecurity/NexWarden/blob/main/deploy/wazuh/README.md).
 
 ### Elasticsearch / OpenSearch
 
@@ -253,7 +253,7 @@ Suggested alerts: `increase(nexwarden_ringbuf_dropped_total[5m]) > 0`,
 
 ### Grafana
 
-Import [deploy/grafana/nexwarden.json](../deploy/grafana/nexwarden.json)
+Import [deploy/grafana/nexwarden.json](https://github.com/NexKernelSecurity/NexWarden/blob/main/deploy/grafana/nexwarden.json)
 (Dashboards → New → Import) and pick the Prometheus data source. It shows mode
 and policy state, events/s by type, alerts by rule, denies by identity, drops,
 queue depth, cache hit rate, map usage and per-sink delivery.

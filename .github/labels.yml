@@ -1,0 +1,26 @@
+# Repository labels. Create or update them with:
+#   python3 .github/seed.py --apply   (needs gh with write access; also creates the good first issues)
+- name: good first issue
+  color: "7057ff"
+  description: Scoped and explained for a first contribution
+- name: help wanted
+  color: "008672"
+  description: Maintainers would welcome a contribution
+- name: area/ebpf
+  color: "1d76db"
+  description: Kernel programs (nexwarden-ebpf, nexwarden-common)
+- name: area/policy
+  color: "0e8a16"
+  description: Policy format, compiler, generator, lint (nexwarden-policy)
+- name: area/ot
+  color: "d93f0b"
+  description: OT/ICS protocols, guards, Modbus, asset inventory
+- name: area/cli
+  color: "5319e7"
+  description: The nexwarden CLI and the API
+- name: area/docs
+  color: "0075ca"
+  description: Documentation and translations
+- name: proposal
+  color: "fbca04"
+  description: A significant decision, open for discussion (GOVERNANCE.md)

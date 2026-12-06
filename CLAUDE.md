@@ -18,7 +18,7 @@ Operating context: OT hosts are fragile and long-lived. Never ship anything that
 | `nexwarden-api` | lib | Apache-2.0 | Control plane API: `proto/nexwarden/v1/agent.proto` (gRPC package `nexwarden.v1`, compiled by protox in `build.rs`, no `protoc`), generated tonic client/server, and the unix-socket client `connect`. |
 | `nexwarden-cli` | bin `nexwarden` | Apache-2.0 | Operator CLI (docs/CLI.md): `status`, `mode`, `events`, `procs`, `flows`, `ot assets`, `policy generate/validate/lint/diff/apply/rollback/list/schema`, `doctor`. Commands live in `src/cli.rs` (clap + std only: `build.rs` includes it to generate completions and man pages). Snapshot tests (insta) against a mock API server. |
 | `nexwarden-policy` | lib | Apache-2.0 | Policy model (YAML `nexwarden/v1`, docs/POLICY.md), loading with includes and minisign signatures (`sign.rs`), JSON Schema, lint, reference semantics (`eval`), compiler to kernel entries, generator, diff, `ProcessIdentity`. Pure Rust, **no eBPF/aya dependency**. |
-| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test [--all] | integration-test | vm-test | kernel-test | compat-report | bench | coverage | fuzz | changelog-check | ot-lab-test | dist`. Every CI job is one of these (docs/TESTING.md); the kernel matrix is defined in `src/matrix.rs`. |
+| `xtask` | bin | Apache-2.0 | Dev tasks: `cargo xtask build-ebpf | build | run | test [--all] | integration-test | vm-test | kernel-test | compat-report | bench | coverage | fuzz | changelog-check | ot-lab-test | dist | book`. Every CI job is one of these (docs/TESTING.md); the kernel matrix is defined in `src/matrix.rs`. |
 | `nexwarden-bench` (`bench/`) | bin | Apache-2.0 | Performance harness: connect() latency, CPU and memory with and without the agent, head vs base comparison (docs/PERFORMANCE.md). Run through `cargo xtask bench`. |
 
 Kernel programs, maps, the decision rules and known gaps are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what NexWarden defends against, and what not, in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md). Keep the threat model honest when adding features or finding gaps.
@@ -61,6 +61,7 @@ cargo xtask coverage                     # cargo-llvm-cov; fails if nexwarden-po
 cargo xtask fuzz --secs 60 [target]      # seeds the corpora, runs the cargo-fuzz targets
 cargo xtask changelog-check              # user-visible change without a CHANGELOG.md entry fails
 cargo xtask dist [<target>...]           # release binaries, tarball, .deb, .rpm in <target>/dist/ (docs/RELEASING.md)
+cargo xtask book                         # docs site (docs/book, needs mdbook); regenerates its policy reference
 packaging/test-packages.sh "$PWD/target/dist" x86_64   # install/upgrade/remove the packages in Docker
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
@@ -75,6 +76,8 @@ cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|even
 - `fuzz.yml`, nightly: 15 minutes per target.
 - `e2e.yml`: the OT lab, plus learn -> generate -> enforce on the runner's kernel.
 - `release.yml`, on a `v*` tag: reproducible build checked by a second build, package tests, image, SBOMs (syft), cosign keyless signatures, SLSA provenance (docs/RELEASING.md, docs/VERIFY.md).
+- `docs.yml`: builds the mdBook site on PRs that touch it and deploys it to GitHub Pages from `main`.
+- `dco.yml`: every commit in a PR is signed off (DCO, CONTRIBUTING.md).
 - `scorecard.yml`: OpenSSF Scorecard. `.github/dependabot.yml` updates cargo, actions and the base image.
 
 Images are cached per month, and the console is uploaded as an artifact on failure. Upstream kernels in the matrix need the `lvh` CLI and `zstd` (docs/TESTING.md).
@@ -103,6 +106,7 @@ Images are cached per month, and the console is uploaded as an artifact on failu
 - Decision logic lives in `nexwarden_common::decide` (host-testable), not inline in programs.
 - Policy semantics live in `nexwarden_policy::eval`. The compiler must agree with them: keep the proptest `compiled_map_agrees_with_policy` green, and add a targeted test for any case it took long to find.
 - Policy changes reach the kernel only through the inactive bank plus a `policy_gen` flip (`policy::Engine::install`). Never write the active bank.
+- The book's policy reference (`docs/book/src/reference/policy.md`) is generated from the JSON Schema; after changing the policy model, `UPDATE_GOLDEN=1 cargo test -p xtask`. Docs pages outside `docs/book/src/` are included into the book, so link to files outside `docs/` with absolute GitHub URLs.
 - Generator output is covered by golden files (`nexwarden-policy/testdata`; `UPDATE_GOLDEN=1` to accept changes after reviewing them).
 - Event tgids are host-PID-namespace PIDs. Never resolve them through `/proc` unless the agent runs in the initial PID namespace.
 - Fail open: a zeroed `MODE` must mean learn / allow.

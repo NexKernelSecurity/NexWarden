@@ -2995,6 +2995,7 @@ dependencies = [
  "aya",
  "clap",
  "nexwarden-common",
+ "nexwarden-policy",
  "serde_json",
 ]
 

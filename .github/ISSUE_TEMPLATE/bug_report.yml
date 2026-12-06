@@ -1,0 +1,96 @@
+name: Bug report
+description: Something does not work as documented.
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Security vulnerabilities must not be reported here**: see [SECURITY.md](https://github.com/NexKernelSecurity/NexWarden/blob/main/SECURITY.md).
+        Before posting logs, remove anything private: host names, addresses, user names, policy contents you can't share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        I applied a policy allowing /usr/bin/foo to reach 10.0.0.5:443 and switched to enforce.
+        Expected: foo can connect. Actual: connect() fails with EPERM, event flags ["no_rule"].
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, a minimal policy and config if relevant.
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Agent mode
+      options: [learn, audit, enforce, not running]
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Your best guess; maintainers will relabel if needed.
+      options:
+        - Installation or packaging
+        - Kernel programs (attach, attribution, decisions)
+        - Policy (format, generate, diff, apply)
+        - OT/ICS (guards, Modbus, asset inventory)
+        - CLI or API
+        - Export, metrics, alerts
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: NexWarden version
+      description: "`nexwarden status` or `nexwardend --version`"
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Distribution and kernel
+      description: "`. /etc/os-release; echo $PRETTY_NAME; uname -r`"
+      placeholder: Ubuntu 24.04, 6.8.0-49-generic
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it is installed
+      options: [install.sh, .deb, .rpm, tarball, container image, Helm chart, built from source]
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `sudo nexwarden doctor`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs and events
+      description: "`journalctl -u nexwardend -n 100 --no-pager`, `nexwarden status --json`, `nexwarden events --verdict deny --json`"
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This is not a security vulnerability (those go to SECURITY.md).
+          required: true
