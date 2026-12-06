@@ -9,12 +9,7 @@
 
 [Documentation](https://nexkernelsecurity.github.io/NexWarden/) · [Install](docs/INSTALL.md) · [Policy reference](docs/POLICY.md) · [OT/ICS guide](docs/OT-SAFETY.md) · [العربية](docs/ar/README.md)
 
-<!--
-  Demo: render docs/demo.tape with vhs (https://github.com/charmbracelet/vhs) to
-  docs/demo.gif, then replace this comment and the line below with
-  ![NexWarden in 20 seconds](docs/demo.gif)
--->
-> A 20-second terminal demo is on its way ([`docs/demo.tape`](docs/demo.tape)).
+![NexWarden in 20 seconds: learn, generate a policy, enforce, and a blocked connection](docs/demo.gif)
 
 NexWarden attributes every network connection on a Linux host to the process that
 made it: executable path, SHA-256 of the binary, parent, user, systemd unit and
