@@ -5,7 +5,7 @@
 
 Each platform boots in a VM and runs the full integration suite (`cargo xtask integration-test`): attribution, alerts and export, enforcement, learn -> generate -> enforce, `dns:` rules and the control plane. Distro images also run the packaged systemd unit. Reproduce one row with `cargo xtask kernel-test <target>`.
 
-Last run: 2026-12-06 ([workflow run](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47655363030)).
+Last run: 2026-12-06 ([workflow run](https://github.com/NexKernelSecurity/NexWarden/actions/runs/47660908978)).
 
 | Platform | Target | Kernel | Result | BTF | BPF LSM active | Failed phases |
 |---|---|---|---|---|---|---|
