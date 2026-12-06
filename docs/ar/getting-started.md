@@ -108,8 +108,8 @@ nexwarden policy generate -o policy.yaml
 <div dir="rtl" lang="ar">
 
 تحتوي النتيجة على قاعدة واحدة لكل هوية استخدمت الشبكة: تُدمج المنافذ (ports) في
-نطاقات، وتُجمع العناوين المتجاورة في بادئات (prefixes)، وتُكتب أسماء DNS حيث رأى
-الوكيل الاسم يُحَل، مع تعليقات تذكر عدد الاتصالات وأول ظهور وآخره. وقيمة
+نطاقات، وتُجمع العناوين المتجاورة في بادئات (prefixes)، وتُكتب أسماء DNS حيث رصد
+الوكيل تحليل الاسم (DNS resolution)، مع تعليقات تذكر عدد الاتصالات وأول ظهور وآخره. وقيمة
 `defaultAction` فيها هي `deny`: البرنامج الذي لم يستخدم الشبكة خلال التعلّم لن
 يُسمح له باستخدامها في وضع الفرض.
 
@@ -128,7 +128,7 @@ nexwarden policy generate -o policy.yaml
 </div>
 
 ```sh
-nexwarden policy lint policy.yaml           # أذونات محجوبة أو واسعة أكثر من اللازم
+nexwarden policy lint policy.yaml           # أذونات تحجبها أذونات أوسع (shadowed)، أو واسعة أكثر من اللازم
 nexwarden policy diff policy.yaml --days 7  # ما كان وضع الفرض سيمنعه
 ```
 
