@@ -5,7 +5,8 @@
 1. On `main`, set the version in `Cargo.toml` (`[workspace.package]`, shared by
    every crate), in `deploy/helm/nexwarden/Chart.yaml` (`version` and `appVersion`),
    and in `deploy/kubernetes/nexwarden.yaml` (`deploy/kubernetes/render.sh`).
-   Move the `[Unreleased]` CHANGELOG entries under the new version.
+   Run `cargo update -w`, and the same in `fuzz/` (its own lockfile lists the
+   workspace crates). Move the `[Unreleased]` CHANGELOG entries under the new version.
 2. Merge that through a PR (CI runs the `packages` and `helm` jobs).
 3. Tag the merge commit and push the tag:
    ```sh
