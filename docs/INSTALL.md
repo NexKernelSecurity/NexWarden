@@ -45,8 +45,8 @@ Each release has `nexwarden_<version>-1_<amd64|arm64>.deb` and
 then:
 
 ```sh
-sudo apt install ./nexwarden_0.1.0-1_amd64.deb        # Debian, Ubuntu
-sudo dnf install ./nexwarden-0.1.0-1.x86_64.rpm       # RHEL, Rocky, Alma, Fedora
+sudo apt install ./nexwarden_0.1.1-1_amd64.deb        # Debian, Ubuntu
+sudo dnf install ./nexwarden-0.1.1-1.x86_64.rpm       # RHEL, Rocky, Alma, Fedora
 ```
 
 They have no dependencies (the binaries are static) and install:
@@ -80,7 +80,7 @@ Add operators to the group for read-only CLI access: `sudo usermod -aG nexwarden
 and the licenses. After verifying it:
 
 ```sh
-tar -xzf nexwarden-0.1.0-x86_64-linux.tar.gz && cd nexwarden-0.1.0-x86_64-linux
+tar -xzf nexwarden-0.1.1-x86_64-linux.tar.gz && cd nexwarden-0.1.1-x86_64-linux
 sudo install -m 0755 bin/nexwardend /usr/sbin/ && sudo install -m 0755 bin/nexwarden /usr/bin/
 sudo install -Dm 0640 config.toml /etc/nexwarden/config.toml
 sudo install -m 0644 systemd/nexwardend.service /usr/lib/systemd/system/
@@ -101,7 +101,7 @@ runs as the unprivileged `nonroot` user (65532) by default, which is enough for
 the CLI:
 
 ```sh
-docker run --rm -v "$PWD:/p:ro" --entrypoint nexwarden ghcr.io/nexkernelsecurity/nexwarden:v0.1.0 policy lint /p/policy.yaml
+docker run --rm -v "$PWD:/p:ro" --entrypoint nexwarden ghcr.io/nexkernelsecurity/nexwarden:v0.1.1 policy lint /p/policy.yaml
 ```
 
 The agent itself needs root and the host's kernel interfaces; that is what the
@@ -113,7 +113,7 @@ docker run -d --name nexwardend --restart unless-stopped \
   -v /:/host:ro -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/cgroup:/sys/fs/cgroup \
   -v /sys/kernel/tracing:/sys/kernel/tracing -v /sys/kernel/debug:/sys/kernel/debug \
   -v /var/lib/nexwarden:/var/lib/nexwarden --tmpfs /run/nexwarden \
-  ghcr.io/nexkernelsecurity/nexwarden:v0.1.0
+  ghcr.io/nexkernelsecurity/nexwarden:v0.1.1
 docker exec nexwardend nexwarden status
 ```
 

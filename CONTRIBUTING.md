@@ -117,6 +117,9 @@ requests with commits that lack it. Forgot? `git commit --amend -s` for the last
 commit, or `git rebase --signoff main` for all of them, then force-push your
 branch.
 
+The requirement started with v0.1.1 (December 2026). Earlier commits, all by
+the project's founding maintainer, predate it and were not rewritten.
+
 **Commit style:**
 
 - A summary line in the imperative, up to about 72 characters, saying what the

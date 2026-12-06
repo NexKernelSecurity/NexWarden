@@ -6,6 +6,8 @@
 //! - one rule per identity that used the network, selected by exe, unit, image and
 //!   user (sha256 only with `pin_sha256`, so routine upgrades do not break it);
 //! - one permission per (direction, protocol, peer), ports merged into ranges;
+//!   outbound UDP to an ephemeral port (32768 or above) allows every UDP port
+//!   of that peer, since it is a reply to a changing source port;
 //! - peers with a known DNS name are written as `dns:`;
 //! - other peers are collapsed: when `collapse_hosts` or more hosts of one /24
 //!   (IPv4) or /64 (IPv6) share the same ports, the prefix replaces them;
@@ -67,6 +69,13 @@ impl Stats {
         self.count += count;
     }
 }
+
+/// Start of Linux's default `ip_local_port_range`. Outbound UDP to a port at or
+/// above it is almost always a server's reply to a client's random source port
+/// (systemd-resolved answering on 127.0.0.53, an SNMP agent), which changes with
+/// every query, so the permission for that peer covers every UDP port. (Not the
+/// range itself: the compiler expands port lists into kernel entries, at most 4096.)
+const EPHEMERAL_START: u16 = 32768;
 
 /// One permission being assembled: direction, protocol, peer, ports, stats.
 type Perm = (Direction, u8, Peer, BTreeSet<u16>, Stats);
@@ -285,11 +294,17 @@ pub fn generate(obs: &Observed, o: &Options) -> String {
             for st in ports.values() {
                 s.add(st.count, st.first, st.last);
             }
-            let set: BTreeSet<u16> = if matches!(*proto, 6 | 17) {
+            let mut set: BTreeSet<u16> = if matches!(*proto, 6 | 17) {
                 ports.keys().copied().collect()
             } else {
                 BTreeSet::new()
             };
+            if *dir == Direction::Outbound
+                && *proto == 17
+                && set.range(EPHEMERAL_START..).next().is_some()
+            {
+                set.clear();
+            }
             merged
                 .entry((*dir, *proto, set))
                 .or_default()

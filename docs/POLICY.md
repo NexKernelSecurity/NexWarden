@@ -99,7 +99,7 @@ Limits:
 
 1. **Learn.** Run with `agent.mode = "learn"`. The agent aggregates connections per identity into flows. These are identity, direction, protocol, remote prefix and port, with first/last seen and a count, kept for `flows.max_age_days`.
 2. **Generate.** `nexwarden policy generate --since-days 7 -o policy.yaml` writes a minimal, readable policy, one rule per identity that used the network:
-   - ports are merged into ranges;
+   - ports are merged into ranges; outbound UDP to a port of 32768 or above (a server answering a client's random source port, like systemd-resolved on 127.0.0.53) allows every UDP port of that peer (a range would exceed the 4096-port limit of a port list);
    - 4 or more hosts of one /24 (or /64) on the same ports collapse into the prefix (`--collapse`);
    - peers whose DNS name was observed are written as `dns:`;
    - comments carry counts and first/last seen.

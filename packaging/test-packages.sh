@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NEXKERNEL
 # Installs the .deb and .rpm from `cargo xtask dist` in clean distro containers
 # and checks what they put on disk (docs/RELEASING.md). Needs docker.
 #   packaging/test-packages.sh <dist dir> [x86_64|aarch64]

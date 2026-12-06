@@ -23,7 +23,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ repository = "https://github.com/NexKernelSecurity/NexWarden"
 authors = ["NEXKERNEL"]
 
 [workspace.dependencies]
-nexwarden-common = { path = "nexwarden-common", version = "0.1.0", default-features = false }
+nexwarden-common = { path = "nexwarden-common", version = "0.1.1", default-features = false }
 
 aya = { version = "0.16.0", default-features = false }
 aya-build = { version = "0.2.1", default-features = false }
@@ -58,8 +58,8 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 minisign-verify = { version = "0.3.0", default-features = false }
 minisign = { version = "0.10.0", default-features = false }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-nexwarden-policy = { path = "nexwarden-policy", version = "0.1.0" }
-nexwarden-api = { path = "nexwarden-api", version = "0.1.0" }
+nexwarden-policy = { path = "nexwarden-policy", version = "0.1.1" }
+nexwarden-api = { path = "nexwarden-api", version = "0.1.1" }
 
 # Control plane (gRPC over a unix socket; the .proto is compiled by protox, no protoc).
 tonic = { version = "0.14.9" }
