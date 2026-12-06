@@ -48,18 +48,22 @@ the agent in enforce mode ([INSTALL.md](INSTALL.md) lists what they do).
 These are settings, not files, so OpenSSF Scorecard (`scorecard.yml`) can only
 report them. Set them on GitHub:
 
-**Branch protection for `main`** (Settings → Rules → Rulesets, target `main`):
-- Require a pull request before merging, with 1 approving review. Dismiss stale
-  approvals on new commits, and require approval of the most recent push.
-- Require status checks to pass, the branch to be up to date, and at least
-  these checks: `check`, `supply-chain`, `coverage`, `fuzz-build`, `bench`,
-  `packages`, `helm`.
-- Block force pushes and deletions. Do not allow bypassing, administrators included.
-- Require signed commits (optional, but scored).
+**Rulesets.** Import both files in `.github/rulesets/` (Settings → Rules →
+Rulesets → New ruleset → Import a ruleset):
 
-**Tags:** a ruleset on `refs/tags/v*` allowing only maintainers to create tags,
-and blocking updates and deletions. A release tag is the signing identity
-(VERIFY.md), so moving one must be impossible.
+- `main.json`, for `main`: pull requests required (0 approvals while there is one
+  maintainer; raise it to 1 with a second), the checks that run on every pull
+  request (`ci.yml`, `dco.yml`, `codeql.yml`, `e2e.yml`; not the kernel matrix,
+  which runs only for kernel-facing paths), signed commits, linear history, no
+  force pushes or deletion. Nobody bypasses it: a repository owned by a personal
+  account cannot list GitHub Actions as a bypass actor. So `kernel-matrix.yml`
+  cannot commit `docs/COMPATIBILITY.md` to `main`. It leaves a notice and the
+  table as the run's `compatibility` artifact: copy it into a pull request, for
+  example with each release.
+- `release-tags.json`, for `refs/tags/v*`: tags can be created but never moved or
+  deleted. A release tag is the signing identity (VERIFY.md).
+
+When a required check is renamed or added, update `main.json` and re-import it.
 
 **Actions:**
 - Settings → Actions → General → Workflow permissions: **Read repository

@@ -72,7 +72,7 @@ cd fuzz && AYA_BUILD_SKIP=1 cargo +nightly-2026-12-02 fuzz run <mbap|policy|even
 
 `vm-test` needs `qemu-system-x86`, `qemu-utils`, `genisoimage` and `musl-tools` (apt names; ring, the export sinks' TLS, compiles C for the static musl build), plus read/write access to `/dev/kvm` (join the `kvm` group); without KVM it falls back to slow emulation. The first run downloads the cloud image (about 700 MB, checksum-verified) into `<target>/vm/`. Guest binaries are static musl builds, which is why `rust-toolchain.toml` lists the musl target. The full serial console of the last run is in `<target>/vm/console.log`. CI (`.github/workflows/`):
 - `ci.yml`, on every PR: checks, supply chain, CHANGELOG, coverage, fuzz build, and the benchmark gate.
-- `kernel-matrix.yml`: `kernel-test` for every target, publishing docs/COMPATIBILITY.md from `main`.
+- `kernel-matrix.yml`: `kernel-test` for every target. The table for docs/COMPATIBILITY.md is the run's `compatibility` artifact; `main`'s ruleset (`.github/rulesets/`) refuses the workflow's commit, so it reaches `main` through a pull request.
 - `fuzz.yml`, nightly: 15 minutes per target.
 - `e2e.yml`: the OT lab, plus learn -> generate -> enforce on the runner's kernel.
 - `release.yml`, on a `v*` tag: reproducible build checked by a second build, package tests, image, SBOMs (syft), cosign keyless signatures, SLSA provenance (docs/RELEASING.md, docs/VERIFY.md).
