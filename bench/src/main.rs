@@ -506,9 +506,12 @@ fn run(
         .into_iter()
         .map(|(k, runs)| {
             let m = |f: &str| median(runs.iter().filter_map(|r| r[f].as_f64()).collect());
+            let each = |f: &str| runs.iter().map(|r| r[f].clone()).collect::<Vec<_>>();
             (
                 k,
-                json!({ "p50": m("p50"), "p99": m("p99"), "mean": m("mean") }),
+                // `rounds`: the per-round figures, for the gate's overlap check.
+                json!({ "p50": m("p50"), "p99": m("p99"), "mean": m("mean"),
+                        "rounds": { "p50": each("p50"), "p99": each("p99") } }),
             )
         })
         .collect();
@@ -579,7 +582,10 @@ fn run(
         }
     }
     for runs in &steps {
-        load.push(median_step(runs));
+        let mut m = median_step(runs);
+        let each = |f: &str| runs.iter().map(|r| r[f].clone()).collect::<Vec<_>>();
+        m["rounds"] = json!({ "agent_cpu_pct": each("agent_cpu_pct"), "agent_peak_rss_mib": each("agent_peak_rss_mib") });
+        load.push(m);
     }
     Ok(json!({
         "host": host(),
@@ -643,22 +649,54 @@ fn report(r: &Value) -> String {
 
 /// Metrics compared between `head` and `base`, with the absolute change below
 /// which a difference counts as noise (shared CI machines jitter by about that).
+///
+/// A metric fails only if its median is worse by more than `max_pct` and the
+/// floor, and every round of head is worse than every round of base. Public
+/// runners moved the medians of an unchanged agent by 12% between modes of one
+/// run (PR #14), but interleaved rounds of a real regression do not overlap.
 fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
-    let mut checks: Vec<(String, f64, f64, f64)> = Vec::new();
+    struct Check {
+        name: String,
+        head: f64,
+        base: f64,
+        floor: f64,
+        head_rounds: Vec<f64>,
+        base_rounds: Vec<f64>,
+    }
+    let nums = |v: &Value| -> Vec<f64> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .collect()
+    };
+    let mut checks: Vec<Check> = Vec::new();
     let lat = &r["latency_us"];
     let over = |cfg: &str, f: &str| {
         lat[cfg][f].as_f64().unwrap_or(f64::NAN) - lat["none"][f].as_f64().unwrap_or(f64::NAN)
     };
+    // Overhead per round: each round measured `none` and the agent back to back.
+    let over_rounds = |cfg: &str, f: &str| -> Vec<f64> {
+        let none = nums(&lat["none"]["rounds"][f]);
+        let a = nums(&lat[cfg]["rounds"][f]);
+        if a.len() != none.len() {
+            return Vec::new();
+        }
+        a.iter().zip(&none).map(|(a, n)| a - n).collect()
+    };
     for mode in ["audit", "enforce"] {
         for f in ["p50", "p99"] {
-            checks.push((
-                format!("{mode} connect() {f} overhead µs"),
-                over(&format!("head/{mode}"), f),
-                over(&format!("base/{mode}"), f),
+            let (h, b) = (format!("head/{mode}"), format!("base/{mode}"));
+            checks.push(Check {
+                name: format!("{mode} connect() {f} overhead µs"),
+                head: over(&h, f),
+                base: over(&b, f),
                 // The tail jitters more: in one CI run the unchanged base agent's
                 // p99 overhead differed by 2.4 µs between its audit and enforce runs.
-                if f == "p99" { 5.0 } else { 2.0 },
-            ));
+                floor: if f == "p99" { 5.0 } else { 2.0 },
+                head_rounds: over_rounds(&h, f),
+                base_rounds: over_rounds(&b, f),
+            });
         }
     }
     let load: Vec<&Value> = r["load"].as_array().into_iter().flatten().collect();
@@ -678,24 +716,42 @@ fn compare(r: &Value, max_pct: f64) -> (Vec<String>, usize) {
         // CPU at 10,000/s swung by 2-3 points between head and base with an
         // identical agent binary (PR #4, three runs; base itself ranged 14-33%).
         for (field, floor) in [("agent_cpu_pct", 5.0), ("agent_peak_rss_mib", 2.0)] {
-            checks.push((
-                format!("{mode} {}/s {field}", l["rate"]),
-                l[field].as_f64().unwrap_or(f64::NAN),
-                b[field].as_f64().unwrap_or(f64::NAN),
+            checks.push(Check {
+                name: format!("{mode} {}/s {field}", l["rate"]),
+                head: l[field].as_f64().unwrap_or(f64::NAN),
+                base: b[field].as_f64().unwrap_or(f64::NAN),
                 floor,
-            ));
+                head_rounds: nums(&l["rounds"][field]),
+                base_rounds: nums(&b["rounds"][field]),
+            });
         }
     }
     let mut failed = 0;
     let lines = checks
         .into_iter()
-        .map(|(name, head, base, floor)| {
-            let bad = head > base * (1.0 + max_pct / 100.0) && head - base > floor;
+        .map(|c| {
+            let worse = c.head > c.base * (1.0 + max_pct / 100.0) && c.head - c.base > c.floor;
+            // Without per-round figures (an older results file) the medians decide.
+            let apart = c.head_rounds.is_empty()
+                || c.base_rounds.is_empty()
+                || c.head_rounds.iter().copied().fold(f64::INFINITY, f64::min)
+                    > c.base_rounds
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+            let bad = worse && apart;
             failed += usize::from(bad);
             format!(
-                "{} {name}: base {base:.2} -> head {head:.2} ({:+.1}%)",
-                if bad { "REGRESSION" } else { "ok" },
-                (head - base) / base.abs().max(f64::EPSILON) * 100.0
+                "{} {}: base {:.2} -> head {:.2} ({:+.1}%)",
+                match (bad, worse) {
+                    (true, _) => "REGRESSION",
+                    (false, true) => "noise (rounds overlap)",
+                    (false, false) => "ok",
+                },
+                c.name,
+                c.base,
+                c.head,
+                (c.head - c.base) / c.base.abs().max(f64::EPSILON) * 100.0
             )
         })
         .collect();
@@ -750,6 +806,35 @@ mod tests {
         assert_eq!(compare(&results(14.0, 14.5), 10.0).1, 0);
         // CPU 10 -> 10.9 %: under 10%.
         assert_eq!(compare(&results(14.0, 10.9), 10.0).1, 0);
+    }
+
+    #[test]
+    fn compare_needs_rounds_apart() {
+        let with_rounds = |head: [f64; 3], base: [f64; 3]| {
+            json!({
+                "latency_us": {
+                    "none": { "p50": 10.0, "p99": 20.0, "rounds": { "p50": [10.0, 10.0, 10.0], "p99": [20.0, 20.0, 20.0] } },
+                    "base/audit": { "p50": base[1], "p99": 26.0, "rounds": { "p50": base, "p99": [26.0, 26.0, 26.0] } },
+                    "head/audit": { "p50": head[1], "p99": 26.0, "rounds": { "p50": head, "p99": [26.0, 26.0, 26.0] } },
+                },
+                "load": [],
+            })
+        };
+        // Medians 32 -> 36 µs (+4 µs, +17%), but one head round beat a base round.
+        assert_eq!(
+            compare(&with_rounds([31.0, 36.0, 40.0], [30.0, 32.0, 33.0]), 10.0).1,
+            0
+        );
+        // The same medians with every head round worse: a regression.
+        assert_eq!(
+            compare(&with_rounds([34.0, 36.0, 40.0], [30.0, 32.0, 33.0]), 10.0).1,
+            1
+        );
+        // Rounds apart but the medians within 10% and the floor: not a regression.
+        assert_eq!(
+            compare(&with_rounds([33.5, 33.5, 33.5], [32.0, 32.0, 33.0]), 10.0).1,
+            0
+        );
     }
 
     #[test]

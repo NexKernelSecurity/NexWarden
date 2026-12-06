@@ -409,6 +409,10 @@ pub fn bench(
     args.extend(["--modes".into(), modes.to_owned()]);
     if quick {
         args.extend(["--rounds", "1", "--secs", "5"].map(String::from));
+    } else if base.is_some() {
+        // The gate needs every head round worse than every base round: with 5
+        // rounds, an unchanged agent orders that way by chance 1 time in 252.
+        args.extend(["--rounds", "5"].map(String::from));
     }
     let root = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?.trim() == "0";
     let mut run = if root {

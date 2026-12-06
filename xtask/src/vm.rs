@@ -61,35 +61,36 @@ mkdir -p /etc/nexwarden && printf '[agent]\nmode = "audit"\n' > /etc/nexwarden/c
 install -m 0644 /nw/nexwardend.service /etc/systemd/system/nexwardend.service
 systemctl daemon-reload
 sd=0
-systemctl start nexwardend || sd=1   # Type=notify: returns once READY=1 arrived
+fail() { say "systemd smoke check failed: $*"; sd=1; }
+systemctl start nexwardend || fail "start (audit)"   # Type=notify: returns once READY=1 arrived
 sleep 2
 pid=$(systemctl show -p MainPID --value nexwardend)
 say "active=$(systemctl is-active nexwardend) pid=$pid"
 say "CapEff $(grep CapEff /proc/$pid/status | awk '{print $2}') = $(capsh --decode=$(grep CapEff /proc/$pid/status | awk '{print $2}') 2>/dev/null | cut -d= -f2)"
 # Watchdog: WatchdogSec=30 kills a silent service; still the same pid after 35 s.
 sleep 35
-[ "$(systemctl show -p MainPID --value nexwardend)" = "$pid" ] && [ "$(systemctl show -p NRestarts --value nexwardend)" = 0 ] || sd=1
+[ "$(systemctl show -p MainPID --value nexwardend)" = "$pid" ] && [ "$(systemctl show -p NRestarts --value nexwardend)" = 0 ] || fail "watchdog: pid changed or restarted"
 say "watchdog: pid after 35s $(systemctl show -p MainPID --value nexwardend), restarts $(systemctl show -p NRestarts --value nexwardend)"
 # Self-checks ran (10 s interval) under the unit's sandbox without false alarms.
 tampers=$(journalctl -u nexwardend --no-pager | grep -c "TAMPERING DETECTED")
 say "tamper self-check: $tampers findings"
-[ "$tampers" = 0 ] || { journalctl -u nexwardend --no-pager | grep "TAMPERING" | sed 's/^/NWVM| /'; sd=1; }
+[ "$tampers" = 0 ] || { journalctl -u nexwardend --no-pager | grep "TAMPERING" | sed 's/^/NWVM| /'; fail "tamper self-check"; }
 say "$(systemd-analyze security nexwardend --no-pager 2>/dev/null | grep 'Overall exposure')"
 printf '[agent]\nmode = "learn"\n' > /etc/nexwarden/config.toml
-systemctl reload nexwardend || sd=1
+systemctl reload nexwardend || fail "reload"
 sleep 1
-systemctl stop nexwardend || sd=1
+systemctl stop nexwardend || fail "stop after reload"
 
 # Fail-open "keep": links survive a crash; the restarted agent releases the old ones;
 # a detach-mode run leaves nothing pinned.
 printf '[agent]\non_exit = "keep"\n' > /etc/nexwarden/config.toml
-systemctl start nexwardend || sd=1
+systemctl start nexwardend || fail "start (keep)"
 sleep 2
 kill -9 "$(systemctl show -p MainPID --value nexwardend)"
 sleep 0.5
 links=$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null | wc -l)
 say "keep: $links links still pinned after SIGKILL: $(ls /sys/fs/bpf/nexwarden/links | tr '\n' ' ')"
-[ "$links" -gt 0 ] || sd=1
+[ "$links" -gt 0 ] || fail "keep: no links pinned after SIGKILL"
 # Restart=on-failure brings it back after 2 s; start-up then takes a few seconds more.
 for i in $(seq 30); do
   released=$(journalctl -u nexwardend -o cat --no-pager | grep -c 'released link left attached by a previous run')
@@ -97,16 +98,16 @@ for i in $(seq 30); do
   sleep 1
 done
 say "keep: restarted agent released $released old links, active=$(systemctl is-active nexwardend)"
-[ "$released" -ge "$links" ] || sd=1
+[ "$released" -ge "$links" ] || fail "keep: old links not released"
 systemctl stop nexwardend
 printf '[agent]\non_exit = "detach"\n' > /etc/nexwarden/config.toml
-systemctl start nexwardend && systemctl stop nexwardend
+systemctl start nexwardend && systemctl stop nexwardend || fail "start/stop (detach)"
 say "detach: links left pinned: $(ls /sys/fs/bpf/nexwarden/links 2>/dev/null | wc -l)"
-[ -z "$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null)" ] || sd=1
+[ -z "$(ls /sys/fs/bpf/nexwarden/links 2>/dev/null)" ] || fail "detach: links left pinned"
 journalctl -u nexwardend -o cat --no-pager | grep -E 'capabilities reduced|configuration reloaded|kernel programs (attached|detached)|startup scan' | cut -c1-400 | sed 's/^/NWVM| journal: /'
-journalctl -u nexwardend -o cat --no-pager | grep -q 'configuration reloaded' || sd=1
-journalctl -u nexwardend -o cat --no-pager | grep -q 'kernel programs detached' || sd=1
-[ "$(ls /sys/fs/bpf/nexwarden 2>/dev/null | grep -c IDENTITY)" = 0 ] || sd=1
+journalctl -u nexwardend -o cat --no-pager | grep -q 'configuration reloaded' || fail "no 'configuration reloaded' in the journal"
+journalctl -u nexwardend -o cat --no-pager | grep -q 'kernel programs detached' || fail "no 'kernel programs detached' in the journal"
+[ "$(ls /sys/fs/bpf/nexwarden 2>/dev/null | grep -c IDENTITY)" = 0 ] || fail "IDENTITY map still pinned: $(ls /sys/fs/bpf/nexwarden | tr '\n' ' ')"
 if [ $sd != 0 ]; then
   systemctl status nexwardend --no-pager -l 2>&1 | tail -15 | sed 's/^/NWVM| status: /'
   journalctl -u nexwardend -o cat --no-pager | grep -v '"level":"INFO"' | tail -25 | cut -c1-400 | sed 's/^/NWVM| journal: /'
