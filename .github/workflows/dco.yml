@@ -1,7 +1,8 @@
 name: DCO
 
 # Every commit in a pull request carries a Signed-off-by line matching its author
-# (Developer Certificate of Origin, CONTRIBUTING.md). Merge commits are skipped.
+# (Developer Certificate of Origin, CONTRIBUTING.md). Merge commits are skipped,
+# and so are Dependabot's own commits in pull requests Dependabot opened.
 on:
   pull_request:
 
@@ -21,9 +22,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
         run: |
+          bot="49699333+dependabot[bot]@users.noreply.github.com"
           bad=0
           for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            # Dependabot cannot sign off. Its commits are exempt only in pull
+            # requests GitHub says it opened: a commit's author email alone can be faked.
+            if [ "$PR_USER" = "dependabot[bot]" ] && [ "$(git show -s --format=%ae "$c")" = "$bot" ]; then
+              continue
+            fi
             want="Signed-off-by: $(git show -s --format='%an <%ae>' "$c")"
             if ! git show -s --format=%B "$c" | grep -qxF "$want"; then
               echo "::error::$(git show -s --format='%h %s' "$c"): missing \"$want\""
