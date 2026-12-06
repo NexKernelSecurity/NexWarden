@@ -137,8 +137,10 @@ jobs:
         with:
           name: compatibility
           path: docs/COMPATIBILITY.md
-      # Through the contents API rather than git push: GitHub signs the commit, so
-      # it passes the "require signed commits" rule on main (docs/RELEASING.md).
+      # Through the contents API rather than git push, so GitHub signs the commit.
+      # Where main's ruleset requires pull requests (NexKernelSecurity/NexWarden,
+      # docs/RELEASING.md), the commit is refused: the table stays in this run's
+      # summary and artifact, and docs/COMPATIBILITY.md is updated in a pull request.
       - name: Commit to main
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
@@ -148,6 +150,8 @@ jobs:
           path=docs/COMPATIBILITY.md
           sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=main" --jq .sha)
           base64 -w0 "$path" > content.b64
-          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$path" \
+          if ! gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$path" \
             -f message="docs: update kernel compatibility table" -f branch=main \
-            -f sha="$sha" -F content=@content.b64 >/dev/null
+            -f sha="$sha" -F content=@content.b64 >/dev/null; then
+            echo "::notice title=Compatibility table not committed::main refused the commit (branch ruleset). Download the 'compatibility' artifact and update $path in a pull request."
+          fi
