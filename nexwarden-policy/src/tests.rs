@@ -537,7 +537,7 @@ fn generated_policy_is_valid_and_allows_what_it_learned() {
 /// port was learned as that single port, so in enforce mode every later reply
 /// was denied and DNS broke host-wide.
 #[test]
-fn udp_replies_to_ephemeral_ports_allow_the_whole_range() {
+fn udp_replies_to_ephemeral_ports_allow_any_port_of_the_peer() {
     let identity = ProcessIdentity {
         exe: "/usr/lib/systemd/systemd-resolved".into(),
         sha256: None,
