@@ -6,3 +6,4 @@
 .idea/
 *.swp
 .DS_Store
+/docs/book/book/

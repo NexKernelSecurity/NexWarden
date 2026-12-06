@@ -1,0 +1,31 @@
+# A Python web application (gunicorn or uvicorn) run by systemd as its own user.
+#
+# Python is one binary for every script on the host, so the selector is the
+# systemd unit and the user, not the executable: a venv's `python` is a symlink
+# and the kernel sees /usr/bin/python3.x. The rule then covers the app and
+# every Python worker it starts, and nothing else that runs Python.
+#
+# What it stops: a remote code execution in the app (template injection,
+# deserialization, a compromised dependency) can't open a reverse shell, reach the
+# cloud metadata service or talk to anything but the database, the cache and the
+# APIs listed here.
+#
+# Adapt: the unit name, user, addresses and API names. Or learn them: run in
+# learn mode for a week, then `nexwarden policy generate`.
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: python-webapp
+  description: Web application with a database, a cache and two external APIs
+defaultAction: allow
+rules:
+  - name: webapp
+    selector: { unit: webapp.service, user: webapp }
+    network:
+      - { direction: inbound, protocol: tcp, cidr: 127.0.0.1/32, ports: [8000] }  # from nginx
+      - { protocol: tcp, cidr: 10.0.2.10/32, ports: [5432] }  # PostgreSQL
+      - { protocol: tcp, cidr: 10.0.2.20/32, ports: [6379] }  # Redis
+      - { protocol: tcp, dns: api.stripe.com, ports: [443] }
+      - { protocol: tcp, dns: smtp.sendgrid.net, ports: [587] }
+      - { protocol: udp, cidr: 127.0.0.53/32, ports: [53] }
+      - { protocol: tcp, cidr: 127.0.0.53/32, ports: [53] }

@@ -1,0 +1,33 @@
+# nginx as a TLS-terminating reverse proxy in front of an application.
+#
+# What it allows: nginx (master and workers) may connect to its upstreams and to
+# the local DNS stub, and nothing else. A worker that is exploited and tries to
+# fetch a second stage, scan the internal network or reach a C2 server fails at
+# connect() with EPERM in enforce mode. Other programs on the host are not
+# affected (defaultAction: allow).
+#
+# Adapt: the upstream addresses and ports. Then run
+# `nexwarden policy diff nginx.yaml --days 7` before enforcing.
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: nginx
+  description: Reverse proxy, may reach its upstreams only
+defaultAction: allow
+rules:
+  - name: nginx
+    description: nginx master and workers (the selector is the binary, not the user, since workers run as www-data or nginx).
+    selector: { exe: /usr/sbin/nginx }
+    network:
+      # Clients connect in on 80 and 443 from anywhere (::/0 includes IPv4; `policy
+      # lint` warns about any-address permissions, expected for a public listener).
+      # Inbound is recorded and checked in audit, not blocked (docs/ARCHITECTURE.md,
+      # "Known gaps").
+      - { direction: inbound, protocol: tcp, cidr: "::/0", ports: [80, 443] }
+      # Upstreams: the application servers behind proxy_pass.
+      - { protocol: tcp, cidr: 127.0.0.1/32, ports: [8000] }
+      - { protocol: tcp, cidr: 10.0.1.0/24, ports: [8080] }
+      # Name resolution through systemd-resolved, for `resolver` and upstream names.
+      - { protocol: udp, cidr: 127.0.0.53/32, ports: [53] }
+      # With `ssl_stapling on`, add your certificate authority's OCSP responder, e.g.
+      #   - { protocol: tcp, dns: ocsp.example-ca.com, ports: [80] }

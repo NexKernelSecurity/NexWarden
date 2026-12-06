@@ -1,0 +1,58 @@
+name: Feature request
+description: An idea for NexWarden.
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem before the solution: the best feature requests explain what you are trying to do and why it is hard today.
+        Large changes (policy format, API, what is blocked by default) go through a public proposal first, see [GOVERNANCE.md](https://github.com/NexKernelSecurity/NexWarden/blob/main/GOVERNANCE.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, on which kind of host, and what gets in the way.
+      placeholder: On our OT jump hosts, engineers use a vendor tool that speaks S7comm. We want to allow it to read from PLCs but not to download programs.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How you imagine it working. Example policy YAML, CLI commands or config are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, other tools, other designs.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Kernel programs (eBPF)
+        - Policy
+        - OT/ICS protocols
+        - CLI or API
+        - Export, metrics, alerts
+        - Packaging and deployment
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety
+      description: Could this block legitimate traffic, or change how NexWarden fails? How should it behave in learn and audit mode?
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - "Yes, I'd like to implement it"
+        - I can help test it
+        - "No"

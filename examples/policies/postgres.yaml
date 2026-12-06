@@ -1,0 +1,32 @@
+# PostgreSQL primary with a streaming standby and pgBackRest backups.
+#
+# The postgres server itself needs no outbound connection on a primary: clients
+# and the standby connect in. An outbound connection from the server binary is
+# what an attacker gets from `COPY ... TO PROGRAM`, a malicious extension or
+# dblink abuse, so the rule lists none. Backups go through pgbackrest, a
+# separate binary with its own rule.
+#
+# Adapt: the client subnet, the standby's address and the backup repository.
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: postgres
+  description: PostgreSQL primary, no outbound connections from the server
+defaultAction: allow
+rules:
+  - name: postgres
+    description: The server and its backends (Debian/Ubuntu paths; RHEL uses /usr/pgsql-*/bin/postgres).
+    selector: { exe: /usr/lib/postgresql/*/bin/postgres, user: postgres }
+    network:
+      - { direction: inbound, protocol: tcp, cidr: 10.0.1.0/24, ports: [5432] }  # application servers
+      - { direction: inbound, protocol: tcp, cidr: 10.0.2.11/32, ports: [5432] } # standby (replication)
+      - { direction: inbound, protocol: tcp, cidr: 127.0.0.1/32, ports: [5432] } # local tools
+  - name: pgbackrest
+    description: WAL archiving (archive_command) and backups to the repository host over TLS.
+    selector: { exe: /usr/bin/pgbackrest, user: postgres }
+    network:
+      - { protocol: tcp, cidr: 10.0.3.5/32, ports: [8432] }
+      - { protocol: udp, cidr: 127.0.0.53/32, ports: [53] }
+  # On the standby, the walreceiver (the same postgres binary) connects out to the
+  # primary: add this permission to the postgres rule there.
+  #   - { protocol: tcp, cidr: 10.0.2.10/32, ports: [5432] }

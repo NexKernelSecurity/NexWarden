@@ -4,6 +4,15 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- Open-source release material:
+  - `README.md` with a quick start (from install to the first blocked connection), a feature table and a comparison with Falco, Tetragon, OpenSnitch and nftables; `docs/demo.tape` scripts the demo GIF.
+  - A documentation site (mdBook, `docs/book/`, `cargo xtask book`) published to GitHub Pages by `docs.yml`: getting started, concepts, a policy reference generated from the JSON Schema (a test keeps it current), the OT/ICS guide, integrations, upgrades and troubleshooting, architecture and the security model.
+  - Arabic documentation: the README and Getting started in `docs/ar/`.
+  - Example policies for nginx, PostgreSQL, sshd and a Python web application in `examples/policies/`.
+  - Community files: CONTRIBUTING (with DCO sign-off, checked by `dco.yml` on pull requests), CODE_OF_CONDUCT (Contributor Covenant 2.1), GOVERNANCE, MAINTAINERS, SUPPORT and ROADMAP; issue forms, a pull request template, CODEOWNERS, labels and good first issues (`.github/seed.py`).
+
 ### Changed
 
 - YAML is parsed and written with serde-saphyr (pure Rust, maintained) instead of serde_yaml_ng, which depended on the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449). Every policy in the repository and the fuzz corpus loads to the same result, with two differences:

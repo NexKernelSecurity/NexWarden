@@ -756,4 +756,15 @@ fn shipped_ot_packs_load() {
     let lab = crate::load(&dir.join("../examples/ot-lab/policy.yaml")).unwrap();
     assert_eq!(lab.enforce_guards, ["modbus-tcp"]);
     assert!(lab.modbus_guard().is_some_and(|(_, enforced)| enforced));
+    // examples/policies: every one loads and selects something.
+    let mut n = 0;
+    for f in std::fs::read_dir(dir.join("../examples/policies")).unwrap() {
+        let f = f.unwrap().path();
+        if f.extension().is_some_and(|e| e == "yaml") {
+            let p = crate::load(&f).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!p.rules.is_empty(), "{}", f.display());
+            n += 1;
+        }
+    }
+    assert_eq!(n, 4);
 }

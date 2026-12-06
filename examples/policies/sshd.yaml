@@ -1,0 +1,25 @@
+# OpenSSH server: no TCP forwarding out of this host.
+#
+# Connections that sshd opens on behalf of a user are made by sshd itself:
+# `ssh -L` and `ssh -D` (local and dynamic forwarding), and `ProxyJump` through
+# this host. Listing no outbound permissions turns this host into a dead end for
+# pivoting, whatever AllowTcpForwarding says, while logins keep working (they
+# are inbound). The user's shell and the programs it runs are other identities,
+# not covered by this rule.
+#
+# Adapt: the admin network, and the directory service if sshd authenticates
+# against LDAP or Kerberos through PAM (sssd usually does that, in its own process).
+apiVersion: nexwarden/v1
+kind: Policy
+metadata:
+  name: sshd
+  description: SSH logins from the admin network, no forwarding through this host
+defaultAction: allow
+rules:
+  - name: sshd
+    description: The listener and its per-connection processes.
+    selector: { exe: /usr/sbin/sshd, user: root }
+    network:
+      - { direction: inbound, protocol: tcp, cidr: 10.0.0.0/24, ports: [22] }
+      # Reverse DNS of clients (UseDNS yes) through systemd-resolved.
+      - { protocol: udp, cidr: 127.0.0.53/32, ports: [53] }

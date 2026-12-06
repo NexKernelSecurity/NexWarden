@@ -3,6 +3,7 @@
 
 //! Developer task runner: `cargo xtask <command>`.
 
+mod book;
 mod changelog;
 mod compat;
 #[cfg(target_os = "linux")]
@@ -153,6 +154,9 @@ enum Task {
         /// Rust targets (default: x86_64 and aarch64 musl).
         targets: Vec<String>,
     },
+    /// Build the documentation site (docs/book) with mdBook, regenerating its
+    /// policy reference from the JSON Schema first.
+    Book,
     /// Fail if user-visible code changed since --base without a CHANGELOG.md entry.
     ChangelogCheck {
         /// Git ref to diff against.
@@ -371,6 +375,7 @@ fn main() -> anyhow::Result<()> {
         } => suite::bench(base.as_deref(), max_regression, quick, &modes),
         Task::Coverage { min_policy } => suite::coverage(min_policy),
         Task::Fuzz { secs, targets } => suite::fuzz(secs, &targets),
+        Task::Book => book::build(&workspace().canonicalize()?),
         Task::ChangelogCheck { base } => changelog::check(&base),
         #[cfg(target_os = "linux")]
         Task::Dist { targets } => {

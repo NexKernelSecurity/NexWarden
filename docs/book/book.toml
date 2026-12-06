@@ -1,0 +1,20 @@
+[book]
+title = "NexWarden"
+description = "Process-aware network enforcement for Linux, servers, edge and OT/ICS hosts."
+authors = ["NEXKERNEL"]
+language = "en"
+src = "src"
+
+[build]
+# Every chapter is listed in SUMMARY.md; a missing file is an error, not an empty page.
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/NexKernelSecurity/NexWarden"
+edit-url-template = "https://github.com/NexKernelSecurity/NexWarden/edit/main/docs/book/{path}"
+site-url = "/NexWarden/"
+# Renders ```mermaid blocks (docs/ARCHITECTURE.md) in the browser.
+additional-js = ["theme/mermaid-init.js"]
+
+[output.html.search]
+limit-results = 20

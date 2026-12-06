@@ -19,7 +19,7 @@ running for that exact tag.
 
 Tools: [cosign](https://github.com/sigstore/cosign) 3.0 or later (the
 `.sigstore.json` bundle format), [slsa-verifier](https://github.com/slsa-framework/slsa-verifier) 2.6
-or later, and `sha256sum`. [`install.sh`](../install.sh) does steps 1 and 2
+or later, and `sha256sum`. [`install.sh`](https://github.com/NexKernelSecurity/NexWarden/blob/main/install.sh) does steps 1 and 2
 automatically.
 
 In the commands below, set the tag first:
