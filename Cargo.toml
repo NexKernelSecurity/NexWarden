@@ -53,7 +53,7 @@ sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 tempfile = { version = "3", default-features = false }
 schemars = { version = "1.2", default-features = false, features = ["std", "derive"] }
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 minisign-verify = { version = "0.3.0", default-features = false }
 minisign = { version = "0.10.0", default-features = false }
