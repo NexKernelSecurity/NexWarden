@@ -111,9 +111,27 @@ impl Args {
 
 type LogHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
+/// Parses a log filter without regex span matching: a field filter is a
+/// literal, and a crafted directive cannot make the regex engine allocate
+/// unbounded memory (the agent has no spans to match, so nothing is lost).
+fn env_filter(level: &str) -> Option<EnvFilter> {
+    EnvFilter::builder()
+        .with_regex(false)
+        .parse(level)
+        .ok()
+}
+
+/// The log filter: `RUST_LOG` when it is set and valid, else `[log] level`.
+fn log_filter(cfg: &Config) -> EnvFilter {
+    std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| env_filter(&config::log_filter(&s)))
+        .or_else(|| env_filter(&config::log_filter(&cfg.log.level)))
+        .unwrap_or_else(|| EnvFilter::new("info"))
+}
+
 fn init_logging(cfg: &Config) -> LogHandle {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log.level));
+    let filter = log_filter(cfg);
     let (filter, handle) = reload::Layer::new(filter);
     let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let registry = tracing_subscriber::registry().with(filter);
@@ -472,10 +490,7 @@ fn reload_config(
             applied.dns.sniff = cfg.dns.sniff;
             applied.dns.resolv_conf.clone_from(&cfg.dns.resolv_conf);
             applied.api.clone_from(&cfg.api);
-            if let Err(e) = log.reload(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| EnvFilter::new(&applied.log.level)),
-            ) {
+            if let Err(e) = log.reload(log_filter(&applied)) {
                 error!("log level reload failed: {e}");
             }
             *cfg = applied;

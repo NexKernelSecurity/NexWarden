@@ -264,6 +264,17 @@ impl Default for Log {
     }
 }
 
+/// A `[log] level` with the whitespace around each comma-separated directive
+/// removed.
+///
+/// `tracing-subscriber` 0.3.23 computes a directive's byte offsets on its
+/// trimmed form but slices the untrimmed one, so leading whitespace plus a
+/// non-ASCII character panics in its parser (tokio-rs/tracing#3696). Trimming
+/// each directive first, as the syntax is meant, keeps it on valid boundaries.
+pub fn log_filter(level: &str) -> String {
+    level.split(',').map(str::trim).collect::<Vec<_>>().join(",")
+}
+
 /// `[sink]`: stdout, and the export sinks (docs/EXPORT.md), each a list.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -1008,7 +1019,11 @@ impl Config {
             self.learn.window_days >= 1,
             "learn.window_days must be >= 1"
         );
-        if let Err(e) = tracing_subscriber::EnvFilter::try_new(&self.log.level) {
+        let level = log_filter(&self.log.level);
+        if let Err(e) = tracing_subscriber::EnvFilter::builder()
+            .with_regex(false)
+            .parse(&level)
+        {
             bail!("log.level {:?} is not a valid filter: {e}", self.log.level);
         }
         self.sink.validate()?;
@@ -1163,6 +1178,27 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn spaced_log_level_with_non_ascii_does_not_panic() {
+        // tracing-subscriber 0.3.23 parsed a directive with the offsets of its
+        // trimmed form but sliced the untrimmed one (tokio-rs/tracing#3696).
+        let spaced = "[log]\nlevel = \"  \u{e9}x=debug\"";
+        let cfg = Config::parse(spaced).unwrap();
+        assert_eq!(cfg.log.level, "  \u{e9}x=debug");
+    }
+
+    #[test]
+    fn regex_like_log_level_does_not_oom() {
+        // The 2026-12-11 config fuzz run grew past 2 GB on this 193-byte
+        // directive: tracing-subscriber compiles a `[span{field=...}]` value
+        // as a regex when span matching is enabled. The agent has no spans,
+        // so validation parses without regexes and rejects it cheaply.
+        let oom = r#"[log]
+level = 'i~{{[{{{=.FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFVV.........*........#....................................................?.FFFFVFFFFFFFFFFFFF..}[{[a....      o'
+"#;
+        assert!(Config::parse(oom).is_err());
     }
 
     #[test]

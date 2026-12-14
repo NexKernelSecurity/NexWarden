@@ -4,6 +4,11 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent no longer panics when `log.level` has whitespace around a directive followed by a non-ASCII character. `tracing-subscriber` 0.3.23 slices a directive at byte offsets computed on its trimmed form (tokio-rs/tracing#3696); the filter is normalized before parsing, and an invalid directive is rejected with an error. This was the crash the `config` fuzz target found.
+- The agent no longer exhausts memory when `log.level` has a `[span{...}]` field filter whose value is a pathological regular expression. `tracing-subscriber` compiles those values as regexes; the agent has no spans, so filters are parsed with regex matching disabled. This was the out-of-memory crash the `config` fuzz target found on 2026-12-11.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
