@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- `policy generate --since-days 0` now uses the agent's learn window, like the default, instead of filtering the exported flows again at the current millisecond; that produced an empty, deny-all policy.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added

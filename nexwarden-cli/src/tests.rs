@@ -495,6 +495,12 @@ async fn read_only_commands() {
         "policy_generate_json",
         cli(&s, &["--json", "policy", "generate", "--name", "plant-a"]).await
     );
+    // 0 is the agent's default window (learn.window_days), not "since now".
+    let default = cli(&s, &["policy", "generate", "--name", "plant-a"]).await;
+    let zero_args = ["policy", "generate", "--name", "plant-a", "--since-days", "0"];
+    let zero = cli(&s, &zero_args).await;
+    assert_eq!(zero, default);
+    assert!(zero.contains("collector-historian-scada"), "{zero}");
     // The diff replays observed flows: the historian's are allowed, curl is not covered (deny).
     let p = files(d.path());
     let p = p.to_str().unwrap();

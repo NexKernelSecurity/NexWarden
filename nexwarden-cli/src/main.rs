@@ -749,8 +749,11 @@ async fn policy(o: &mut Out<'_>, socket: &Path, cmd: PolicyCmd) -> R<u8> {
             output,
         } => {
             let obs = export(socket, since_days).await?;
-            let since_ms =
-                since_days.map_or(0, |d| obs.now_ms.saturating_sub(u64::from(d) * DAY_MS));
+            // 0 already means the agent's learn window in `export`; filtering
+            // again at `now` would keep only flows seen this millisecond.
+            let since_ms = since_days
+                .filter(|d| *d > 0)
+                .map_or(0, |d| obs.now_ms.saturating_sub(u64::from(d) * DAY_MS));
             let default_action = match default_action {
                 DefaultArg::Allow => DefaultAction::Allow,
                 DefaultArg::Audit => DefaultAction::Audit,
