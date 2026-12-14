@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%28eBPF%3A%20GPL--2.0%20OR%20MIT%29-blue)](#الترخيص)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/NexKernelSecurity/NexWarden/badge)](https://securityscorecards.dev/viewer/?uri=github.com/NexKernelSecurity/NexWarden)
 
-[English](../../README.md) · [البدء](getting-started.md) · [التوثيق الكامل (بالإنجليزية)](https://nexkernelsecurity.github.io/NexWarden/)
+[English](../../README.md) · [البدء](getting-started.md) · [المفاهيم](concepts.md) · [التوثيق الكامل (بالإنجليزية)](https://nexkernelsecurity.github.io/NexWarden/)
 
 يربط NexWarden كلَّ اتصال شبكي على مضيف لينكس بالعملية (process) التي أنشأته:
 مسار الملف التنفيذي (executable)، وبصمة SHA-256 للملف الثنائي (binary)،
@@ -175,6 +175,7 @@ sudo nexwarden mode learn                              # العودة إلى ع�
 
 [موقع التوثيق](https://nexkernelsecurity.github.io/NexWarden/) (بالإنجليزية) يجمع كل ما يلي في مكان واحد.
 
+- [المفاهيم](concepts.md): الهويات، والأوضاع، والسياسات
 - [التثبيت](../INSTALL.md) و[التحقق من الإصدارات](../VERIFY.md)
 - [السياسات](../POLICY.md): الصيغة، والدلالات، والانتقال من التعلّم إلى الفرض
 - [دليل OT/ICS](../OT-SAFETY.md) و[مختبر OT](../../examples/ot-lab/README.md)
