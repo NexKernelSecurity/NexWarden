@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- `policy lint` no longer reports an overlap between a permission with `protocol: any` and explicit ports and an ICMP/ICMPv6 permission: a port list only matches TCP and UDP, so the two cannot allow the same flow.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
