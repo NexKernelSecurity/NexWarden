@@ -102,8 +102,14 @@ fn permission_covers(broad: &Permission, narrow: &Permission) -> bool {
 }
 
 fn permissions_overlap(a: &Permission, b: &Permission) -> bool {
+    // A port list matches only TCP and UDP, so `protocol: any` with ports
+    // cannot match ICMP/ICMPv6 (a portless protocol); without a port list it
+    // can. `permission_matches` and the compiler agree.
+    let protocols = a.protocol == b.protocol
+        || (a.protocol == Protocol::Any && (b.protocol.has_ports() || a.ports.is_none()))
+        || (b.protocol == Protocol::Any && (a.protocol.has_ports() || b.ports.is_none()));
     a.direction == b.direction
-        && (a.protocol == Protocol::Any || b.protocol == Protocol::Any || a.protocol == b.protocol)
+        && protocols
         && ports_overlap(&a.ports, &b.ports)
         && match (&a.target, &b.target) {
             (Target::Cidr(x), Target::Cidr(y)) => x.covers(y) || y.covers(x),
@@ -262,5 +268,22 @@ mod tests {
     fn notes_rules_without_network() {
         let f = lint_text("  - name: offline\n    selector: { exe: /usr/bin/plc-logger }\n");
         assert!(f.iter().any(|m| m.contains("allows no traffic")), "{f:?}");
+    }
+
+    #[test]
+    fn icmp_does_not_overlap_a_port_list() {
+        // `protocol: any` with ports only matches TCP and UDP; ICMP has none.
+        let f = lint_text(
+            "  - name: any-port\n    selector: { user: x }\n    network: [ { protocol: any, cidr: 10.0.0.0/8, ports: [502] } ]\n  - name: ping\n    selector: { user: x }\n    network: [ { protocol: icmp, cidr: 10.0.0.0/8 } ]\n",
+        );
+        assert!(!f.iter().any(|m| m.contains("overlaps")), "{f:?}");
+    }
+
+    #[test]
+    fn bare_any_overlaps_icmp() {
+        let f = lint_text(
+            "  - name: any\n    selector: { user: x }\n    network: [ { protocol: any, cidr: 10.0.0.0/8 } ]\n  - name: ping\n    selector: { user: x }\n    network: [ { protocol: icmp, cidr: 10.0.0.0/8 } ]\n",
+        );
+        assert!(f.iter().any(|m| m.contains("overlaps")), "{f:?}");
     }
 }
