@@ -111,12 +111,23 @@ impl Args {
 
 type LogHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
+/// Parses a log filter without regex span matching: a field filter is a
+/// literal, and a crafted directive cannot make the regex engine allocate
+/// unbounded memory (the agent has no spans to match, so nothing is lost).
+fn env_filter(level: &str) -> Option<EnvFilter> {
+    EnvFilter::builder()
+        .with_regex(false)
+        .parse(level)
+        .ok()
+}
+
 /// The log filter: `RUST_LOG` when it is set and valid, else `[log] level`.
 fn log_filter(cfg: &Config) -> EnvFilter {
     std::env::var("RUST_LOG")
         .ok()
-        .and_then(|s| EnvFilter::try_new(&config::log_filter(&s)).ok())
-        .unwrap_or_else(|| EnvFilter::new(&config::log_filter(&cfg.log.level)))
+        .and_then(|s| env_filter(&config::log_filter(&s)))
+        .or_else(|| env_filter(&config::log_filter(&cfg.log.level)))
+        .unwrap_or_else(|| EnvFilter::new("info"))
 }
 
 fn init_logging(cfg: &Config) -> LogHandle {

@@ -1020,7 +1020,10 @@ impl Config {
             "learn.window_days must be >= 1"
         );
         let level = log_filter(&self.log.level);
-        if let Err(e) = tracing_subscriber::EnvFilter::try_new(&level) {
+        if let Err(e) = tracing_subscriber::EnvFilter::builder()
+            .with_regex(false)
+            .parse(&level)
+        {
             bail!("log.level {:?} is not a valid filter: {e}", self.log.level);
         }
         self.sink.validate()?;
@@ -1184,6 +1187,18 @@ mod tests {
         let spaced = "[log]\nlevel = \"  \u{e9}x=debug\"";
         let cfg = Config::parse(spaced).unwrap();
         assert_eq!(cfg.log.level, "  \u{e9}x=debug");
+    }
+
+    #[test]
+    fn regex_like_log_level_does_not_oom() {
+        // The 2026-12-11 config fuzz run grew past 2 GB on this 193-byte
+        // directive: tracing-subscriber compiles a `[span{field=...}]` value
+        // as a regex when span matching is enabled. The agent has no spans,
+        // so validation parses without regexes and rejects it cheaply.
+        let oom = r#"[log]
+level = 'i~{{[{{{=.FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFVV.........*........#....................................................?.FFFFVFFFFFFFFFFFFF..}[{[a....      o'
+"#;
+        assert!(Config::parse(oom).is_err());
     }
 
     #[test]
